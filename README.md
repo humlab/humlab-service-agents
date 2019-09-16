@@ -18,8 +18,10 @@ The scripts depend on Duplicity, Python and the Python modules subprocess and ar
 
 3. Assuming the backup scripts are in /etc/humbackup, create a shell script file containing:
 
+`
 #!/bin/bash
 /etc/humbackup/backup.py --config /etc/humbackup/config-inc.json 1>&2 >> /var/log/backup.log
+` 
 
 Put a similar file in /etc/cron.weekly or monthly but with the config file for full backups specified.
 
