@@ -2,7 +2,7 @@
 ------------
 These backup scripts (backup.py and restore.py) are written in Python and utilizes Duplicity which does most of the heavy lifting. Each file area or database you want to backup should be specified as a "section" in the config file. Have a look at a pre-existing config file to see how it's done. The backup script does not do any timing in itself - meaning it will run the backup as often as the script is being run, so if you would like to run a backup each day, put the script in /etc/cron.daily or do manual cron scheduling for it if you prefer that.
 
-Restoring a backup should be as easy as: ./restory.py --config <config file containing the section you wish to restore> --section <section to restore> --destination <where to restore to>
+Restoring a backup should be as easy as: ./restory.py --config *config file containing the section you wish to restore* --section *section to restore* --destination *where to restore to*
 
 
 # PREREQUISITES
