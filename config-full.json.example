@@ -1,0 +1,38 @@
+
+{
+	"backup_server_address": "backup.humlab.umu.se",
+	"backup_server_user": "dataserver",
+	"ssh_identity_file": "/root/.ssh/id_rsa",
+	"lock_file": "/var/backup.lock",
+	"sections": [
+		{
+			"name": "postgresql",
+			"type": "database",
+			"db_type": "postgresql",
+			"port": "5432",
+			"db_dump_location": "/tmp/databases/pgsql",
+			"dump_format": "sql",
+			"username": "postgres",
+			"password": "",
+			"backup_type": "full"
+		},
+		{
+			"name": "mysql",
+			"type": "database",
+			"db_type": "mysql",
+			"port": "3306",
+			"db_dump_location": "/tmp/databases/mysql",
+			"dump_format": "sql",
+			"username": "root",
+			"password": "b1jani8",
+			"backup_type": "full"
+		},
+		{
+                        "name": "etc",
+                        "type": "directory",
+                        "path": "/etc",
+                        "backup_type": "full"
+                }
+	]
+
+}
