@@ -55,7 +55,7 @@ for k,v in config.items():
 					if sectionToRestore == section.get("name"):
 						print("Restoring section "+section.get("name"))
 
-						target = "ssh://"+backupServerUser+"@"+backupServerAddress+"/"+section.get("name")
+						target = "sftp://"+backupServerUser+"@"+backupServerAddress+"/"+section.get("name")
 
 						sectionType = section.get("type")
 						#If this is a directory, just set the source path
