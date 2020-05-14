@@ -8,7 +8,7 @@ Restoring a backup should be as easy as: ./restory.py --config *config file cont
 # PREREQUISITES
 ------------
 The scripts depend on Duplicity, Python and the Python modules subprocess and argparse.
-
+On debian: `apt install duplicity python3-argh python3-ptyprocess`
 
 # INSTALLATION
 ------------
