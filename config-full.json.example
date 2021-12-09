@@ -4,6 +4,8 @@
 	"backup_server_user": "dataserver",
 	"ssh_identity_file": "/root/.ssh/id_rsa",
 	"lock_file": "/var/backup.lock",
+	"use_encryption": false,
+	"encryption_key_id": "",
 	"sections": [
 		{
 			"name": "postgresql",

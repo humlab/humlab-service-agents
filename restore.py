@@ -40,7 +40,16 @@ if "cannot create directory" in result:
 #read config
 config = importConfig(CONFIG_FILE)
 
-duplicityOptions = "--volsize 100 --gpg-options \"--compress-level=1\" --no-encryption"
+duplicityOptions = "--volsize 100 --gpg-options \"--compress-level=1\""
+
+useEncryption = config.get("use_encryption")
+if useEncryption:
+	encryptionKeyId = config.get("encryption_key_id")
+
+if not useEncryption:
+	duplicityOptions += " --no-encryption"
+else:
+	duplicityOptions += " --encrypt-key "+encryptionKeyId
 
 backupServerAddress = config.get("backup_server_address")
 backupServerUser = config.get("backup_server_user")

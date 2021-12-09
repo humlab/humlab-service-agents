@@ -16,24 +16,43 @@ import argparse
 
 TESTMODE = False
 
-CONFIG_FILE = "config-full.json"
-
 parser = argparse.ArgumentParser()
 parser.add_argument("--section")
 parser.add_argument("--config")
 args = parser.parse_args()
-
-selectedSection = args.section
+CONFIG_FILE = None
 CONFIG_FILE = args.config
-
 if CONFIG_FILE == None:
 	print("Define a config file to use with the --config argument.")
 	sys.exit(1)
 
-duplicityOptions = "--exclude-other-filesystems --volsize 1000 --gpg-options \"--compress-level=1\" --no-encryption"
+selectedSection = args.section
+
+#read config
+
+config = importConfig(CONFIG_FILE)
+
+useEncryption = config.get("use_encryption")
+if useEncryption:
+	encryptionKeyId = config.get("encryption_key_id")
+backupServerAddress = config.get("backup_server_address")
+backupServerUser = config.get("backup_server_user")
+sshIdentityFile = config.get("ssh_identity_file")
+
+duplicityOptions = "--exclude-other-filesystems --volsize 1000 --gpg-options \"--compress-level=1\""
+duplicityEnv = ""
+
+if not useEncryption:
+	duplicityOptions += " --no-encryption"
+else:
+	duplicityOptions += " --encrypt-key "+encryptionKeyId
+
 if TESTMODE:
 	print("TEST MODE ACTIVE - ONLY PRETENDING")
 	duplicityOptions += " --dry-run"
+
+duplicityOptions += " --ssh-options=\"-oIdentityFile="+sshIdentityFile+"\""
+
 duplicitySource = ""
 duplicityDestination = ""
 
@@ -43,10 +62,6 @@ if "duplicity" not in result:
 	print("Duplicity isn't available, aborting!")
 	sys.exit(1)
 
-
-#read config
-config = importConfig(CONFIG_FILE)
-
 #check that this script isn't already running
 lockfile = config.get("lock_file")
 
@@ -54,11 +69,6 @@ if os.path.isfile(lockfile):
 	print("ABORTING: Backup locked out because lockfile exists.")
 	sys.exit(1)
 
-
-backupServerAddress = config.get("backup_server_address")
-backupServerUser = config.get("backup_server_user")
-sshIdentityFile = config.get("ssh_identity_file")
-duplicityOptions += " --ssh-options=\"-oIdentityFile="+sshIdentityFile+"\""
 
 for k,v in config.items():
 		if k == "sections":
