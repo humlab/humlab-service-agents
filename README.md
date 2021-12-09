@@ -27,3 +27,8 @@ Put a similar file in /etc/cron.weekly or monthly but with the config file for f
 
 ## Encryption
 If you are going to use encrypted backups, you need to setup gpg with `gpg --gen-key` and enter this key_id in any config files you're using. Also remember to store a copy of the gpg key somewhere else than on the server being backed up. 
+
+
+## Troubleshooting
+`not a valid RSA private key file`
+  * Convert RSA key to older format with `ssh-keygen -p -m PEM -f ~/.ssh/id_rsa`
