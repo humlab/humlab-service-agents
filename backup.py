@@ -6,14 +6,12 @@
 #
 ############################
 
-import os.path, sys, smtplib
-from email.mime.text import MIMEText
-import io
-from subprocess import call
+import os.path, sys
 from subprocess import check_output
 from util import *
 import argparse
 
+VERSION = "1.1.0"
 TESTMODE = False
 
 parser = argparse.ArgumentParser()
@@ -23,13 +21,15 @@ args = parser.parse_args()
 CONFIG_FILE = None
 CONFIG_FILE = args.config
 if CONFIG_FILE == None:
-	print("Define a config file to use with the --config argument.")
+	print("Humbackup version "+VERSION)
+	print("Usage: ./backup.py --config <config-file-path>")
 	sys.exit(1)
 
 selectedSection = args.section
 
-#read config
+duplicityOptions = "--exclude-other-filesystems --volsize 1000 --gpg-options \"--compress-level=2\""
 
+#read config
 config = importConfig(CONFIG_FILE)
 
 useEncryption = config.get("use_encryption")
@@ -37,10 +37,21 @@ if useEncryption:
 	encryptionKeyId = config.get("encryption_key_id")
 backupServerAddress = config.get("backup_server_address")
 backupServerUser = config.get("backup_server_user")
-sshIdentityFile = config.get("ssh_identity_file")
+sshAuthMethod = config.get("ssh_authentication_method")
 
-duplicityOptions = "--exclude-other-filesystems --volsize 1000 --gpg-options \"--compress-level=1\""
-duplicityEnv = ""
+fullBackupsToKeep = config.get("full_backups_to_keep")
+if fullBackupsToKeep == "None":
+	fullBackupsToKeep = 1
+
+if sshAuthMethod == "password":
+	sshPassword = config.get("ssh_password")
+	duplicityOptions += " --ssh-askpass"
+	os.environ["FTP_PASSWORD"] = sshPassword
+
+if sshAuthMethod == "pre-shared keys":
+	sshIdentityFile = config.get("ssh_identity_file")
+	duplicityOptions += " --ssh-options=\"-oIdentityFile="+sshIdentityFile+"\""
+
 
 if not useEncryption:
 	duplicityOptions += " --no-encryption"
@@ -50,8 +61,6 @@ else:
 if TESTMODE:
 	print("TEST MODE ACTIVE - ONLY PRETENDING")
 	duplicityOptions += " --dry-run"
-
-duplicityOptions += " --ssh-options=\"-oIdentityFile="+sshIdentityFile+"\""
 
 duplicitySource = ""
 duplicityDestination = ""
@@ -69,83 +78,83 @@ if os.path.isfile(lockfile):
 	print("ABORTING: Backup locked out because lockfile exists.")
 	sys.exit(1)
 
+def backupSection(section):
+	sectionName = section.get("name")
+	if selectedSection == None or (selectedSection != None and selectedSection == sectionName):
+
+		print("\nSECTION: "+sectionName)
+		target = "sftp://"+backupServerUser+"@"+backupServerAddress+"/"+sectionName
+
+		sectionType = section.get("type")
+		#If this is a directory, just set the source path
+		if sectionType == "directory":
+			source = section.get("path")
+		
+		#If this is a database section, do SQL-dumps of all the databases in the cluster
+		if sectionType == "database":
+			dbDumpCmds = []
+			dbDumpLocation = section.get("db_dump_location")
+			source = dbDumpLocation
+			#Create dumping location directories (this is safe if they already exist)
+			f = os.popen("mkdir -p "+dbDumpLocation)
+			result = f.read()
+			if "cannot create directory" in result:
+				print("Error while trying to create database dumping directories. Aborting.")
+				sys.exit(1)
+
+			dbUser = section.get("username")
+			dbPass = section.get("password")
+			dbPort = section.get("port")
+			dbType = section.get("db_type")
+
+			#For PostgreSQL we also want to grab the user account data and other things which exists on the global plane
+			if dbType == "postgresql":
+				dbDumpCmds.append("touch "+dbDumpLocation+"/pg_globals_dump.sql")
+				dbDumpCmds.append("chmod -v 0600 "+dbDumpLocation+"/pg_globals_dump.sql")
+				dbDumpCmds.append("pg_dumpall --globals-only -p "+dbPort+" -U "+dbUser+" > "+dbDumpLocation+"/pg_globals_dump.sql")
+				dbDumpCmds.append("psql -p "+dbPort+" -U "+dbUser+" -d template1 -qAt -c \"select datname from pg_database where datallowconn\" | xargs -r -I X pg_dump -U "+dbUser+" -C -f "+dbDumpLocation+"/X.sql X")
+			#For MySQL just dumping each database should be enough
+			if dbType == "mysql":
+				dbDumpCmds.append("mysql -s -r -u "+dbUser+" -p"+dbPass+" -e 'show databases' | while read dbname; do mysqldump --single-transaction -u "+dbUser+" -p"+dbPass+" $dbname -r "+dbDumpLocation+"/${dbname}.sql; done")
+
+			print("Dumping databases:")
+			for cmd in dbDumpCmds:
+				print(cmd)
+				if TESTMODE == False:
+					f = os.popen(cmd)
+					result = f.read()
+					print(result)
+
+		backupType = section.get("backup_type")
+		cleanUpCmd = None
+		if backupType == "None":
+			backupType = "incremental"
+		if backupType == "full":
+			cleanUpCmd = "duplicity remove-all-but-n-full "+str(fullBackupsToKeep)+" --force "+duplicityOptions+" "+target
+
+
+		cmd = "duplicity "+backupType+" "+duplicityOptions+" "+source+" "+target
+		print("Executing backup:")
+		print(cmd)
+		if TESTMODE == False:
+			f = os.popen(cmd)
+			result = f.read()
+			print(result)
+
+		if cleanUpCmd != None:
+			print(cleanUpCmd)
+
+		if TESTMODE == False and cleanUpCmd != None:
+			f = os.popen(cleanUpCmd)
+			result = f.read()
+			print(result)
+
 
 for k,v in config.items():
 		if k == "sections":
 				for section in v:
-					#print("section:")
-
 					#For each section/job in the config file...
-					sectionName = section.get("name")
-					if selectedSection == None or (selectedSection != None and selectedSection == sectionName):
-
-						print("\nSECTION: "+sectionName)
-						target = "sftp://"+backupServerUser+"@"+backupServerAddress+"/"+sectionName
-
-						sectionType = section.get("type")
-						#If this is a directory, just set the source path
-						if sectionType == "directory":
-							source = section.get("path")
-						
-						#If this is a database section, do SQL-dumps of all the databases in the cluster
-						if sectionType == "database":
-							dbDumpCmds = []
-							dbDumpLocation = section.get("db_dump_location")
-							source = dbDumpLocation
-							#Create dumping location directories (this is safe if they already exist)
-							f = os.popen("mkdir -p "+dbDumpLocation)
-							result = f.read()
-							if "cannot create directory" in result:
-								print("Error while trying to create database dumping directories. Aborting.")
-								sys.exit(1)
-
-							dbUser = section.get("username")
-							dbPass = section.get("password")
-							dbPort = section.get("port")
-							dbType = section.get("db_type")
-
-							#For PostgreSQL we also want to grab the user account data and other things which exists on the global plane
-							if dbType == "postgresql":
-								dbDumpCmds.append("touch "+dbDumpLocation+"/pg_globals_dump.sql")
-								dbDumpCmds.append("chmod -v 0600 "+dbDumpLocation+"/pg_globals_dump.sql")
-								dbDumpCmds.append("pg_dumpall --globals-only -p "+dbPort+" -U "+dbUser+" > "+dbDumpLocation+"/pg_globals_dump.sql")
-								dbDumpCmds.append("psql -p "+dbPort+" -U "+dbUser+" -d template1 -qAt -c \"select datname from pg_database where datallowconn\" | xargs -r -I X pg_dump -U "+dbUser+" -C -f "+dbDumpLocation+"/X.sql X")
-							#For MySQL just dumping each database should be enough
-							if dbType == "mysql":
-								dbDumpCmds.append("mysql -s -r -u "+dbUser+" -p"+dbPass+" -e 'show databases' | while read dbname; do mysqldump --single-transaction -u "+dbUser+" -p"+dbPass+" $dbname -r "+dbDumpLocation+"/${dbname}.sql; done")
-
-							print("Dumping databases:")
-							for cmd in dbDumpCmds:
-								print(cmd)
-								if TESTMODE == False:
-									f = os.popen(cmd)
-									result = f.read()
-									print(result)
-
-						backupType = section.get("backup_type")
-						cleanUpCmd = None
-						if backupType == "None":
-							backupType = "incremental"
-						if backupType == "full":
-							cleanUpCmd = "duplicity remove-all-but-n-full 1 --force "+duplicityOptions+" "+target
-
-
-						cmd = "duplicity "+backupType+" "+duplicityOptions+" "+source+" "+target
-						print("Executing backup:")
-						print(cmd)
-						if TESTMODE == False:
-							f = os.popen(cmd)
-							result = f.read()
-							print(result)
-
-						if cleanUpCmd != None:
-							print(cleanUpCmd)
-
-						if TESTMODE == False and cleanUpCmd != None:
-							f = os.popen(cleanUpCmd)
-							result = f.read()
-							print(result)
-
+					backupSection(section)
 					
 
 

@@ -1,11 +1,14 @@
 
 {
-	"backup_server_address": "backup.humlab.umu.se",
-	"backup_server_user": "dataserver",
-	"ssh_identity_file": "/root/.ssh/id_rsa",
+	"backup_server_address": "example.com:/backup/path",
+	"backup_server_user": "",
+	"ssh_authentication_method": "password",
+	"ssh_identity_file": "/path/to/id_rsa",
+	"ssh_password": "",
 	"lock_file": "/var/backup.lock",
 	"use_encryption": false,
 	"encryption_key_id": "",
+	"full_backups_to_keep": 3,
 	"sections": [
 		{
 			"name": "postgresql",
