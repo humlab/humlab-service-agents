@@ -127,11 +127,10 @@ def backupSection(section):
 
 		backupType = section.get("backup_type")
 		cleanUpCmd = None
-		if backupType == "None":
-			backupType = "incremental"
+		if backupType == "None" or backupType == "incremental" or backupType == "inc":
+			backupType = "" #Leave blank if incremental, because that will make duplicity automatically fall back to full if there's no full to build an incremental from
 		if backupType == "full":
 			cleanUpCmd = "duplicity remove-all-but-n-full "+str(fullBackupsToKeep)+" --force "+duplicityOptions+" "+target
-
 
 		cmd = "duplicity "+backupType+" "+duplicityOptions+" "+source+" "+target
 		print("Executing backup:")
