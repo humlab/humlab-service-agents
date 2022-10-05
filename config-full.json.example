@@ -17,7 +17,7 @@
 			"port": "5432",
 			"db_dump_location": "/tmp/databases/pgsql",
 			"dump_format": "sql",
-			"username": "postgres",
+			"username": "",
 			"password": "",
 			"backup_type": "full"
 		},
@@ -28,16 +28,22 @@
 			"port": "3306",
 			"db_dump_location": "/tmp/databases/mysql",
 			"dump_format": "sql",
-			"username": "root",
-			"password": "b1jani8",
+			"username": "",
+			"password": "",
 			"backup_type": "full"
 		},
 		{
-                        "name": "etc",
-                        "type": "directory",
-                        "path": "/etc",
-                        "backup_type": "full"
-                }
+			"name": "home",
+			"type": "directory",
+			"path": "/home",
+			"backup_type": "full"
+		}
+		{
+			"name": "etc",
+			"type": "directory",
+			"path": "/etc",
+			"backup_type": "full"
+		}
 	]
 
 }
