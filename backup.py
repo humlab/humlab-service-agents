@@ -14,6 +14,8 @@ import argparse
 VERSION = "1.1.0"
 TESTMODE = False
 
+os.environ['TMPDIR'] = "/data/duplicity-cache"
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--section")
 parser.add_argument("--config")
@@ -27,7 +29,7 @@ if CONFIG_FILE == None:
 
 selectedSection = args.section
 
-duplicityOptions = "--exclude-other-filesystems --volsize 1000 --gpg-options \"--compress-level=2\""
+duplicityOptions = "--exclude-other-filesystems --volsize 1000 --archive-dir=/data/duplicity-cache"
 
 #read config
 config = importConfig(CONFIG_FILE)
