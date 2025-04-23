@@ -12,7 +12,7 @@ These instructions assume some sort of debian/ubuntu-based system and will proba
 
 1. Run `install.sh` as sudo/root to install the dependencies via APT.
 
-2. Setup authentication towards the backup destination. This can be done via SSH pre-shared keys or via config file password.
+2. Setup authentication towards the backup destination. This can be done via SSH pre-shared keys or via config file password. (if you are a humlabber, you probably want to go search sharepoint for a file called install-humbackup-instructions.md for more detailed instructions on how to setup the storage user)
 
 	Alternative A - SSH password method. 
 		1. Specify `ssh_authentication_method` as `password` in your config file(s). 
