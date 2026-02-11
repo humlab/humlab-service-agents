@@ -1,2 +1,2 @@
 #!/bin/bash
-/home/humbackup/backup.py --config /home/humbackup/config-full.json 1>&2 >> /var/log/backup.log
+/home/humbackup/backup.py --config /home/humbackup/config.json backup 1>&2 >> /var/log/backup.log

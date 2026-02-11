@@ -1,0 +1,80 @@
+{
+  "backup_server_address": "example.com",
+  "backup_server_user": "backupuser",
+  "ssh_authentication_method": "password",
+  "ssh_identity_file": "/path/to/id_rsa",
+  "ssh_password": "",
+  "ssh_auto_accept_host_key": false,
+  "ssh_known_hosts_file": "",
+  "ssh_strict_host_key_checking": "",
+  "lock_file": "/var/backup.lock",
+  "status_file": "/var/lib/humbackup/status.json",
+  "log_file": "/var/log/humbackup.log",
+  "log_level": "INFO",
+  "use_encryption": false,
+  "encryption_key_id": "",
+  "duplicity_options": "",
+  "restore_options": "",
+  "schedule": {
+    "full_backup_interval": "3mo",
+    "incremental_interval": "1d",
+    "expected_run_interval": "1d",
+    "missed_backup_grace": "2d"
+  },
+  "full_backups_to_keep": 3,
+  "remove_older_than": "1y",
+  "email": {
+    "enabled": false,
+    "smtp_host": "smtp.example.com",
+    "smtp_port": 587,
+    "smtp_user": "",
+    "smtp_password": "",
+    "use_tls": true,
+    "use_ssl": false,
+    "from": "backup@example.com",
+    "to": ["ops@example.com"],
+    "send_on_success": false,
+    "send_on_warning": true,
+    "send_on_error": true
+  },
+  "sections": [
+    {
+      "name": "postgresql",
+      "type": "database",
+      "db_type": "postgresql",
+      "port": "5432",
+      "db_dump_location": "/tmp/databases/pgsql",
+      "dump_format": "sql",
+      "username": "",
+      "password": "",
+      "full_backup_interval": "3mo",
+      "incremental_interval": "1d"
+    },
+    {
+      "name": "mysql",
+      "type": "database",
+      "db_type": "mysql",
+      "port": "3306",
+      "db_dump_location": "/tmp/databases/mysql",
+      "dump_format": "sql",
+      "username": "",
+      "password": "",
+      "full_backup_interval": "3mo",
+      "incremental_interval": "1d"
+    },
+    {
+      "name": "home",
+      "type": "directory",
+      "path": "/home",
+      "full_backup_interval": "3mo",
+      "incremental_interval": "1d"
+    },
+    {
+      "name": "etc",
+      "type": "directory",
+      "path": "/etc",
+      "full_backup_interval": "3mo",
+      "incremental_interval": "1d"
+    }
+  ]
+}

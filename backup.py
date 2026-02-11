@@ -3,159 +3,604 @@
 ############################
 # All backups are run as often as this script (defined by cron scheduling).
 # Backup jobs are read from config.json
-#
 ############################
 
-import os.path, sys
-from subprocess import check_output
-from util import *
 import argparse
+import calendar
+import os
+import shlex
+import sys
+from datetime import datetime, timedelta, timezone
+from subprocess import run, Popen, PIPE
+import threading
 
-VERSION = "1.1.0"
+from util import add_file_handler, importConfig, read_state, send_email, setup_logger, write_state
+
+VERSION = "3.0.0"
 TESTMODE = False
 
 os.environ['TMPDIR'] = "/data/duplicity-cache"
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--section")
-parser.add_argument("--config")
-args = parser.parse_args()
-CONFIG_FILE = None
-CONFIG_FILE = args.config
-if CONFIG_FILE == None:
-	print("Humbackup version "+VERSION)
-	print("Usage: ./backup.py --config <config-file-path>")
-	sys.exit(1)
 
-selectedSection = args.section
-
-duplicityOptions = "--exclude-other-filesystems --volsize 1000 --archive-dir=/data/duplicity-cache"
-
-#read config
-config = importConfig(CONFIG_FILE)
-
-useEncryption = config.get("use_encryption")
-if useEncryption:
-	encryptionKeyId = config.get("encryption_key_id")
-backupServerAddress = config.get("backup_server_address")
-backupServerUser = config.get("backup_server_user")
-sshAuthMethod = config.get("ssh_authentication_method")
-
-fullBackupsToKeep = config.get("full_backups_to_keep")
-if fullBackupsToKeep == "None":
-	fullBackupsToKeep = 1
-
-if sshAuthMethod == "password":
-	sshPassword = config.get("ssh_password")
-	duplicityOptions += " --ssh-askpass"
-	os.environ["FTP_PASSWORD"] = sshPassword
-
-if sshAuthMethod == "pre-shared keys":
-	sshIdentityFile = config.get("ssh_identity_file")
-	duplicityOptions += " --ssh-options=\"-oIdentityFile="+sshIdentityFile+"\""
+def utc_now():
+	return datetime.now(timezone.utc)
 
 
-if not useEncryption:
-	duplicityOptions += " --no-encryption"
-else:
-	duplicityOptions += " --encrypt-key "+encryptionKeyId
+def to_iso(dt):
+	if not dt:
+		return None
+	return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
-if TESTMODE:
-	print("TEST MODE ACTIVE - ONLY PRETENDING")
-	duplicityOptions += " --dry-run"
 
-duplicitySource = ""
-duplicityDestination = ""
+def parse_iso(value):
+	if not value:
+		return None
+	try:
+		if value.endswith("Z"):
+			return datetime.fromisoformat(value.replace("Z", "+00:00"))
+		return datetime.fromisoformat(value)
+	except Exception:
+		return None
 
-result = check_output(["duplicity", "-V"]).decode("utf-8")
 
-if "duplicity" not in result:
-	print("Duplicity isn't available, aborting!")
-	sys.exit(1)
+def add_months(dt, months):
+	month_index = dt.month - 1 + months
+	year = dt.year + month_index // 12
+	month = month_index % 12 + 1
+	day = min(dt.day, calendar.monthrange(year, month)[1])
+	return dt.replace(year=year, month=month, day=day)
 
-#check that this script isn't already running
-lockfile = config.get("lock_file")
 
-if os.path.isfile(lockfile):
-	print("ABORTING: Backup locked out because lockfile exists.")
-	sys.exit(1)
+def parse_interval(value, label):
+	if value is None:
+		return None
+	if isinstance(value, (int, float)):
+		return {"months": 0, "delta": timedelta(days=float(value))}
+	if isinstance(value, str):
+		s = value.strip().lower()
+		if s in ("none", "disabled", "off"):
+			return None
+		if s.endswith("mo") or s.endswith("mos") or s.endswith("month") or s.endswith("months"):
+			num = int(s.split()[0]) if " " in s else int(s.replace("months", "").replace("month", "").replace("mos", "").replace("mo", ""))
+			return {"months": num, "delta": timedelta(0)}
+		units = {"w": 7, "d": 1, "h": 1 / 24}
+		for unit, days in units.items():
+			if s.endswith(unit):
+				num = float(s[:-1])
+				return {"months": 0, "delta": timedelta(days=num * days)}
+		try:
+			num = float(s)
+			return {"months": 0, "delta": timedelta(days=num)}
+		except Exception:
+			pass
+	raise ValueError("Invalid interval for %s: %s" % (label, value))
 
-def backupSection(section):
-	sectionName = section.get("name")
-	if selectedSection == None or (selectedSection != None and selectedSection == sectionName):
 
-		print("\nSECTION: "+sectionName)
-		target = "sftp://"+backupServerUser+"@"+backupServerAddress+"/"+sectionName
+def next_due(last_time, interval):
+	if not interval:
+		return None
+	if interval["months"] > 0:
+		return add_months(last_time, interval["months"])
+	return last_time + interval["delta"]
 
-		sectionType = section.get("type")
-		#If this is a directory, just set the source path
-		if sectionType == "directory":
+
+def is_due(last_time, interval, now):
+	if not interval:
+		return True
+	if last_time is None:
+		return True
+	return now >= next_due(last_time, interval)
+
+
+def is_overdue(last_time, interval, grace, now):
+	if not interval or last_time is None:
+		return False
+	due = next_due(last_time, interval)
+	if grace:
+		if grace["months"] > 0:
+			due = add_months(due, grace["months"])
+		due = due + grace["delta"]
+	return now > due
+
+
+def duration_for_duplicity(value):
+	if value is None:
+		return None
+	if isinstance(value, (int, float)):
+		return str(int(value)) + "D"
+	if isinstance(value, str):
+		s = value.strip().lower()
+		if s.endswith("mo") or s.endswith("mos") or s.endswith("month") or s.endswith("months"):
+			num = int(s.split()[0]) if " " in s else int(s.replace("months", "").replace("month", "").replace("mos", "").replace("mo", ""))
+			return str(num) + "M"
+		if s.endswith("y") or s.endswith("yr") or s.endswith("year") or s.endswith("years"):
+			num = int(s.split()[0]) if " " in s else int(s.replace("years", "").replace("year", "").replace("yr", "").replace("y", ""))
+			return str(num) + "Y"
+		if s.endswith("w"):
+			return s[:-1] + "W"
+		if s.endswith("d"):
+			return s[:-1] + "D"
+	return None
+
+
+def run_cmd(cmd, logger, env=None, shell=False):
+	if isinstance(cmd, list):
+		log_cmd = " ".join(cmd)
+	else:
+		log_cmd = cmd
+	logger.info("Command: %s", log_cmd)
+	if TESTMODE:
+		return 0, "", ""
+
+	process = Popen(cmd, stdout=PIPE, stderr=PIPE, text=True, env=env, shell=shell)
+
+	stdout_lines = []
+	stderr_lines = []
+
+	def _read_stream(stream, log_fn, sink):
+		for line in iter(stream.readline, ""):
+			line = line.rstrip("\n")
+			if line:
+				log_fn(line)
+			sink.append(line)
+		stream.close()
+
+	stdout_thread = threading.Thread(target=_read_stream, args=(process.stdout, logger.info, stdout_lines))
+	stderr_thread = threading.Thread(target=_read_stream, args=(process.stderr, logger.warning, stderr_lines))
+	stdout_thread.start()
+	stderr_thread.start()
+
+	return_code = process.wait()
+	stdout_thread.join()
+	stderr_thread.join()
+
+	return return_code, "\n".join(stdout_lines), "\n".join(stderr_lines)
+
+
+def build_common_options(config, for_backup):
+	options = []
+	if for_backup:
+		options += ["--exclude-other-filesystems", "--volsize", "1000", "--archive-dir=/data/duplicity-cache"]
+	else:
+		options += ["--volsize", "100", "--gpg-options", "--compress-level=1"]
+
+	use_encryption = config.get("use_encryption")
+	if not use_encryption:
+		options.append("--no-encryption")
+	else:
+		options += ["--encrypt-key", config.get("encryption_key_id")]
+
+	ssh_auth_method = config.get("ssh_authentication_method")
+	ssh_options = []
+	if ssh_auth_method == "pre-shared keys":
+		ssh_identity_file = config.get("ssh_identity_file")
+		ssh_options.append("-oIdentityFile=" + ssh_identity_file)
+	if config.get("ssh_auto_accept_host_key") is True:
+		ssh_options.append("-oStrictHostKeyChecking=accept-new")
+	known_hosts_file = config.get("ssh_known_hosts_file")
+	if known_hosts_file:
+		ssh_options.append("-oUserKnownHostsFile=" + known_hosts_file)
+	strict_host_key_checking = config.get("ssh_strict_host_key_checking")
+	if strict_host_key_checking:
+		ssh_options.append("-oStrictHostKeyChecking=" + strict_host_key_checking)
+	if ssh_options:
+		options.append("--ssh-options=" + " ".join(ssh_options))
+
+	extra_key = "duplicity_options" if for_backup else "restore_options"
+	extra = config.get(extra_key)
+	if extra is None and not for_backup:
+		extra = config.get("duplicity_options")
+
+	extra_list = []
+	if isinstance(extra, list):
+		extra_list = extra
+	elif isinstance(extra, str) and extra.strip():
+		extra_list = shlex.split(extra)
+
+	has_progress = "--progress" in extra_list
+	has_verbosity = "--verbosity" in extra_list
+	if not has_progress:
+		options.append("--progress")
+	if not has_verbosity:
+		options += ["--verbosity", "notice"]
+
+	options += extra_list
+
+	if TESTMODE:
+		options.append("--dry-run")
+
+	return options
+
+
+def build_env(config):
+	env = os.environ.copy()
+	if config.get("ssh_authentication_method") == "password":
+		password = config.get("ssh_password", "")
+		env["BACKEND_PASSWORD"] = password
+		env["FTP_PASSWORD"] = password
+	return env
+
+
+def validate_config(config, logger):
+	if not config.get("backup_server_address") or not config.get("backup_server_user"):
+		logger.error("Missing backup_server_address or backup_server_user in config")
+		sys.exit(1)
+
+
+def check_duplicity(logger):
+	result = run(["duplicity", "-V"], capture_output=True, text=True)
+	if result.returncode != 0 or "duplicity" not in result.stdout:
+		logger.error("Duplicity isn't available, aborting!")
+		sys.exit(1)
+
+	try:
+		duplicity_process = run(["pgrep", "-x", "duplicity"], capture_output=True, text=True).stdout.strip()
+		if duplicity_process:
+			logger.error("ABORTING: Another instance of duplicity is already running (PID: %s)", duplicity_process)
+			sys.exit(1)
+	except Exception:
+		pass
+
+
+def find_section(config, name):
+	for section in config.get("sections", []):
+		if section.get("name") == name:
+			return section
+	return None
+
+
+def run_backup(args, config, logger):	
+	global TESTMODE
+	selected_section = args.section
+	if args.dry_run:
+		TESTMODE = True
+
+	validate_config(config, logger)
+	check_duplicity(logger)
+
+	lockfile = config.get("lock_file")
+	if lockfile and os.path.isfile(lockfile):
+		logger.error("ABORTING: Backup locked out because lockfile exists.")
+		sys.exit(1)
+	if lockfile:
+		lock_dir = os.path.dirname(lockfile) or "."
+		if not os.access(lock_dir, os.W_OK) and os.geteuid() != 0:
+			logger.error("Lockfile directory is not writable: %s", lock_dir)
+			logger.error("Run as root or change lock_file to a writable path in config.json.")
+			sys.exit(1)
+
+	status_file = config.get("status_file", "/var/lib/humbackup/status.json")
+	state = read_state(status_file)
+	state.setdefault("sections", {})
+
+	now = utc_now()
+	previous_last_run = parse_iso(state.get("last_run"))
+
+	schedule = config.get("schedule", {})
+	full_interval = parse_interval(schedule.get("full_backup_interval", "1mo"), "full_backup_interval")
+	incremental_interval = parse_interval(schedule.get("incremental_interval", "1d"), "incremental_interval")
+	expected_run_interval = parse_interval(schedule.get("expected_run_interval", schedule.get("incremental_interval", "1d")), "expected_run_interval")
+	missed_grace = parse_interval(schedule.get("missed_backup_grace", "0d"), "missed_backup_grace")
+
+	full_backups_to_keep = config.get("full_backups_to_keep")
+	remove_older_than = config.get("remove_older_than")
+	if isinstance(full_backups_to_keep, str) and full_backups_to_keep.lower() == "none":
+		full_backups_to_keep = None
+	if isinstance(remove_older_than, str) and remove_older_than.lower() == "none":
+		remove_older_than = None
+
+	warnings = []
+	errors = []
+	successes = []
+	skipped = []
+
+	duplicity_options = build_common_options(config, for_backup=True)
+	env = build_env(config)
+	backup_server_address = config.get("backup_server_address")
+	backup_server_user = config.get("backup_server_user")
+
+	def backup_section(section):
+		section_name = section.get("name")
+		if selected_section is not None and selected_section != section_name:
+			return
+
+		logger.info("SECTION: %s", section_name)
+		target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + section_name
+
+		section_type = section.get("type")
+		if section_type == "directory":
 			source = section.get("path")
-		
-		#If this is a database section, do SQL-dumps of all the databases in the cluster
-		if sectionType == "database":
-			dbDumpCmds = []
-			dbDumpLocation = section.get("db_dump_location")
-			source = dbDumpLocation
-			#Create dumping location directories (this is safe if they already exist)
-			f = os.popen("mkdir -p "+dbDumpLocation)
-			result = f.read()
-			if "cannot create directory" in result:
-				print("Error while trying to create database dumping directories. Aborting.")
-				sys.exit(1)
+		elif section_type == "database":
+			source = section.get("db_dump_location")
+			if not source:
+				raise ValueError("db_dump_location missing for section " + section_name)
+			rc, _, _ = run_cmd(["mkdir", "-p", source], logger)
+			if rc != 0:
+				raise RuntimeError("Failed to create db dump location for " + section_name)
 
-			dbUser = section.get("username")
-			dbPass = section.get("password")
-			dbPort = section.get("port")
-			dbType = section.get("db_type")
+			db_dump_cmds = []
+			db_user = section.get("username")
+			db_pass = section.get("password")
+			db_port = section.get("port")
+			db_type = section.get("db_type")
 
-			#For PostgreSQL we also want to grab the user account data and other things which exists on the global plane
-			if dbType == "postgresql":
-				dbDumpCmds.append("touch "+dbDumpLocation+"/pg_globals_dump.sql")
-				dbDumpCmds.append("chmod -v 0600 "+dbDumpLocation+"/pg_globals_dump.sql")
-				dbDumpCmds.append("pg_dumpall --globals-only -p "+dbPort+" -U "+dbUser+" > "+dbDumpLocation+"/pg_globals_dump.sql")
-				dbDumpCmds.append("psql -p "+dbPort+" -U "+dbUser+" -d template1 -qAt -c \"select datname from pg_database where datallowconn\" | xargs -r -I X pg_dump -U "+dbUser+" -C -f "+dbDumpLocation+"/X.sql X")
-			#For MySQL just dumping each database should be enough
-			if dbType == "mysql":
-				dbDumpCmds.append("mysql -s -r -u "+dbUser+" -p"+dbPass+" -e 'show databases' | while read dbname; do mysqldump --single-transaction -u "+dbUser+" -p"+dbPass+" $dbname -r "+dbDumpLocation+"/${dbname}.sql; done")
+			if db_type == "postgresql":
+				db_dump_cmds.append("touch " + source + "/pg_globals_dump.sql")
+				db_dump_cmds.append("chmod 0600 " + source + "/pg_globals_dump.sql")
+				db_dump_cmds.append("pg_dumpall --globals-only -p " + db_port + " -U " + db_user + " > " + source + "/pg_globals_dump.sql")
+				db_dump_cmds.append("psql -p " + db_port + " -U " + db_user + " -d template1 -qAt -c \"select datname from pg_database where datallowconn\" | xargs -r -I X pg_dump -U " + db_user + " -C -f " + source + "/X.sql X")
+			if db_type == "mysql":
+				db_dump_cmds.append("mysql -s -r -u " + db_user + " -p" + db_pass + " -e 'show databases' | while read dbname; do mysqldump --single-transaction -u " + db_user + " -p" + db_pass + " $dbname -r " + source + "/${dbname}.sql; done")
 
-			print("Dumping databases:")
-			for cmd in dbDumpCmds:
-				print(cmd)
-				if TESTMODE == False:
-					f = os.popen(cmd)
-					result = f.read()
-					print(result)
+			logger.info("Dumping databases:")
+			for cmd in db_dump_cmds:
+				rc, _, _ = run_cmd(cmd, logger, shell=True)
+				if rc != 0:
+					raise RuntimeError("Database dump failed for " + section_name)
+		else:
+			raise ValueError("Unsupported section type " + str(section_type))
 
-		backupType = section.get("backup_type")
-		cleanUpCmd = None
-		if backupType == "None" or backupType == "incremental" or backupType == "inc":
-			backupType = "" #Leave blank if incremental, because that will make duplicity automatically fall back to full if there's no full to build an incremental from
-		if backupType == "full":
-			cleanUpCmd = "duplicity remove-all-but-n-full "+str(fullBackupsToKeep)+" --force "+duplicityOptions+" "+target
+		section_state = state["sections"].setdefault(section_name, {})
+		last_full = parse_iso(section_state.get("last_full"))
+		last_incremental = parse_iso(section_state.get("last_incremental"))
+		last_backup = parse_iso(section_state.get("last_backup"))
 
-		cmd = "duplicity "+backupType+" "+duplicityOptions+" "+source+" "+target
-		print("Executing backup:")
-		print(cmd)
-		if TESTMODE == False:
-			f = os.popen(cmd)
-			result = f.read()
-			print(result)
+		section_full_interval = parse_interval(section.get("full_backup_interval"), "section.full_backup_interval") if section.get("full_backup_interval") else full_interval
+		section_inc_interval = parse_interval(section.get("incremental_interval"), "section.incremental_interval") if section.get("incremental_interval") else incremental_interval
+		section_grace = parse_interval(section.get("missed_backup_grace"), "section.missed_backup_grace") if section.get("missed_backup_grace") else missed_grace
 
-		if cleanUpCmd != None:
-			print(cleanUpCmd)
+		due_full = is_due(last_full, section_full_interval, now)
+		due_inc = is_due(last_backup, section_inc_interval, now)
 
-		if TESTMODE == False and cleanUpCmd != None:
-			f = os.popen(cleanUpCmd)
-			result = f.read()
-			print(result)
+		backup_type = ""
+		if args.force:
+			if due_full:
+				backup_type = "full"
+			else:
+				backup_type = ""
+		else:
+			if due_full:
+				backup_type = "full"
+			elif due_inc:
+				backup_type = ""
+			else:
+				skipped.append(section_name)
+				logger.info("Skipping %s - not due yet", section_name)
+				return
+
+		cmd = ["duplicity"]
+		if backup_type:
+			cmd.append(backup_type)
+		cmd += duplicity_options + [source, target]
+
+		rc, _, _ = run_cmd(cmd, logger, env=env)
+		if rc != 0:
+			errors.append(section_name)
+			section_state["last_result"] = "error"
+			return
+
+		section_state["last_backup"] = to_iso(now)
+		section_state["last_result"] = "success"
+		if backup_type == "full":
+			section_state["last_full"] = to_iso(now)
+		else:
+			section_state["last_incremental"] = to_iso(now)
+
+		successes.append(section_name)
+
+		if backup_type == "full":
+			if full_backups_to_keep:
+				clean_cmd = ["duplicity", "remove-all-but-n-full", str(full_backups_to_keep), "--force"] + duplicity_options + [target]
+				run_cmd(clean_cmd, logger, env=env)
+			if remove_older_than:
+				duration = duration_for_duplicity(remove_older_than)
+				if duration:
+					clean_cmd = ["duplicity", "remove-older-than", duration, "--force"] + duplicity_options + [target]
+					run_cmd(clean_cmd, logger, env=env)
+
+		if is_overdue(last_backup, section_inc_interval, section_grace, now):
+			warnings.append(section_name + " backup overdue")
+		if is_overdue(last_full, section_full_interval, section_grace, now):
+			warnings.append(section_name + " full backup overdue")
+
+	try:
+		if lockfile:
+			with open(lockfile, "w") as f:
+				f.write(str(os.getpid()))
+
+		for section in config.get("sections", []):
+			backup_section(section)
+
+		state["last_run"] = to_iso(now)
+		write_state(status_file, state)
+
+		if is_overdue(previous_last_run, expected_run_interval, missed_grace, now):
+			warnings.append("Backup runner overdue")
+
+		if warnings:
+			logger.warning("Warnings: %s", "; ".join(warnings))
+		if errors:
+			logger.error("Errors in sections: %s", ", ".join(errors))
+
+		if config.get("email"):
+			should_send = False
+			if errors and config.get("email", {}).get("send_on_error", True):
+				should_send = True
+			if warnings and config.get("email", {}).get("send_on_warning", True):
+				should_send = True
+			if (not errors and not warnings) and config.get("email", {}).get("send_on_success", False):
+				should_send = True
+
+			if should_send:
+				subject_status = "OK"
+				if errors:
+					subject_status = "ERROR"
+				elif warnings:
+					subject_status = "WARNING"
+				subject = "Humbackup " + subject_status + " - " + now.strftime("%Y-%m-%d")
+				lines = []
+				lines.append("Run time: " + now.isoformat())
+				lines.append("Success: " + (", ".join(successes) if successes else "none"))
+				lines.append("Skipped: " + (", ".join(skipped) if skipped else "none"))
+				lines.append("Errors: " + (", ".join(errors) if errors else "none"))
+				lines.append("Warnings: " + ("; ".join(warnings) if warnings else "none"))
+				send_email(config.get("email"), subject, "\n".join(lines), logger=logger)
+
+	finally:
+		if lockfile and os.path.isfile(lockfile):
+			os.remove(lockfile)
+
+	logger.info("Humbackup run completed")
 
 
-for k,v in config.items():
-		if k == "sections":
-				for section in v:
-					#For each section/job in the config file...
-					backupSection(section)
-					
+def run_restore(args, config, logger):
+	validate_config(config, logger)
+	check_duplicity(logger)
+
+	if not args.section:
+		logger.error("Restore requires --section")
+		sys.exit(1)
+
+	section = find_section(config, args.section)
+	if not section:
+		logger.error("Section not found: %s", args.section)
+		sys.exit(1)
+
+	destination = args.destination
+	if not destination:
+		logger.error("Restore destination is required")
+		sys.exit(1)
+
+	os.makedirs(destination, exist_ok=True)
+
+	backup_server_address = config.get("backup_server_address")
+	backup_server_user = config.get("backup_server_user")
+	section_name = section.get("name")
+	target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + section_name
+
+	duplicity_options = build_common_options(config, for_backup=False)
+	if args.date:
+		duplicity_options += ["--time", args.date]
+
+	cmd = ["duplicity", "restore"] + duplicity_options + [target, destination]
+	logger.info("Restoring section %s to %s", section_name, destination)
+
+	env = build_env(config)
+	rc, _, _ = run_cmd(cmd, logger, env=env)
+	if rc != 0:
+		logger.error("Restore failed for section %s", section_name)
+		sys.exit(1)
+	logger.info("Restore completed")
 
 
+def run_status(args, config, logger):
+	status_file = config.get("status_file", "/var/lib/humbackup/status.json")
+	state = read_state(status_file)
+	if not state:
+		print("No status found at " + status_file)
+		return
+
+	section_filter = args.section
+	print("Last run: " + str(state.get("last_run")))
+	sections = state.get("sections", {})
+	for name, info in sections.items():
+		if section_filter and name != section_filter:
+			continue
+		print("Section: " + name)
+		print("  last_backup: " + str(info.get("last_backup")))
+		print("  last_full: " + str(info.get("last_full")))
+		print("  last_incremental: " + str(info.get("last_incremental")))
+		print("  last_result: " + str(info.get("last_result")))
+
+
+def find_default_config():
+	candidates = [
+		"/etc/humbackup/config.json",
+		"/opt/humbackup/config.json",
+		os.path.join(os.getcwd(), "config.json"),
+	]
+	for path in candidates:
+		if os.path.isfile(path):
+			return path
+	return None
+
+
+def parse_args():
+	examples = """Examples:
+  backup.py --config /home/humbackup/config.json backup
+  backup.py --config /home/humbackup/config.json --section home backup
+  backup.py --config /home/humbackup/config.json --dry-run backup
+  backup.py --config /home/humbackup/config.json backup --force
+  backup.py --config /home/humbackup/config.json --section etc restore --destination /tmp/restore
+  backup.py --config /home/humbackup/config.json --section home restore --destination /tmp/restore --date 2024-12-01
+  backup.py --config /home/humbackup/config.json status
+"""
+
+	parser = argparse.ArgumentParser(
+		description="Humbackup - duplicity wrapper",
+		formatter_class=argparse.RawTextHelpFormatter,
+		epilog=examples,
+	)
+	parser.add_argument("--config", help="Path to config.json")
+	parser.add_argument("--version", action="version", version="Humbackup " + VERSION)
+	parser.add_argument("--section", help="Section name (used by backup/restore/status)")
+	parser.add_argument("--dry-run", action="store_true", help="Do not execute duplicity (backup only)")
+
+	subparsers = parser.add_subparsers(dest="command")
+
+	backup_parser = subparsers.add_parser("backup", help="Run backups that are due")
+	backup_parser.add_argument("--force", action="store_true", help="Run backup even if not due")
+	backup_parser.set_defaults()
+
+	restore_parser = subparsers.add_parser("restore", help="Restore a section")
+	restore_parser.add_argument("--destination", required=True, help="Destination path for restore")
+	restore_parser.add_argument("--date", help="Restore time (e.g. 2024-12-01 or '1W')")
+
+	status_parser = subparsers.add_parser("status", help="Show last backup status")
+	status_parser.set_defaults()
+
+	args = parser.parse_args()
+	if args.command is None:
+		parser.print_help()
+		sys.exit(0)
+
+	if not args.config:
+		args.config = find_default_config()
+
+	if not args.config:
+		parser.print_help()
+		print("\nMissing --config and no default config found in /etc/humbackup/config.json, /opt/humbackup/config.json, or ./config.json")
+		sys.exit(1)
+
+	return args
+
+
+def main():
+	args = parse_args()
+	config = importConfig(args.config)
+	logger = setup_logger(config.get("log_file"), config.get("log_level", "INFO"))
+	install_dir = os.path.dirname(os.path.abspath(__file__))
+	logs_dir = os.path.join(install_dir, "logs")
+	run_log = os.path.join(logs_dir, "humbackup-" + utc_now().strftime("%Y%m%d-%H%M%S") + ".log")
+	try:
+		add_file_handler(logger, run_log)
+	except Exception:
+		logger.warning("Unable to write run log to %s", run_log)
+	logger.info("Humbackup version %s starting", VERSION)
+
+	if args.command == "backup":
+		run_backup(args, config, logger)
+		return
+	if args.command == "restore":
+		run_restore(args, config, logger)
+		return
+	if args.command == "status":
+		run_status(args, config, logger)
+		return
+
+	logger.error("Unknown command: %s", args.command)
+	sys.exit(1)
+
+
+if __name__ == "__main__":
+	main()

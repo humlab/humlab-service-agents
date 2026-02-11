@@ -1,41 +1,96 @@
 
 # Humbackup - Humlab backup system for servers
 
-## OVERVIEW
-These backup scripts (backup.py and restore.py) are written in Python and utilizes Duplicity which does most of the heavy lifting. 
-Each file area or database you want to backup should be specified as a "section" in the config file. 
-Have a look at a pre-existing config file to see how it's done. 
-The backup script does not do any timing in itself - meaning it will run the backup as often as the script is being run. 
+## Quickstart
+1. Install dependencies and copy files:
+   `sudo ./install.sh`
+2. Copy `config.json.example` to `config.json` and edit it (or edit `/opt/humbackup/config.json` if installed to the default prefix).
+3. Run a backup:
+   `./backup.py --config ./config.json backup`
 
-## INSTALLATION
-These instructions assume some sort of debian/ubuntu-based system and will probably work on most of those.
+If you omit `--config`, the script searches (in order): `/etc/humbackup/config.json`, `/opt/humbackup/config.json`, `./config.json`.
 
-1. Run `install.sh` as sudo/root to install the dependencies via APT.
+## Overview
+Humbackup is a Python wrapper around Duplicity. It reads a single `config.json` with one or more backup "sections" (directories or databases), decides what is due based on your schedule, and runs full or incremental backups accordingly. It also writes status metadata and can email warnings or errors.
 
-2. Setup authentication towards the backup destination. This can be done via SSH pre-shared keys or via config file password. (if you are a humlabber, you probably want to go search sharepoint for a file called install-humbackup-instructions.md for more detailed instructions on how to setup the storage user)
+Current version: `3.0.0`.
 
-	Alternative A - SSH password method. 
-		1. Specify `ssh_authentication_method` as `password` in your config file(s). 
-		2. Set `backup_server_user` and `ssh_password` to whatever you specified on the backup destination.
-		3. Do a normal ssh/sftp login to the backup destination with the account so that its public key becomes known locally.
-	Alternative B - SSH pre-shared keys method. 
-		1. Setup SSH pre-shared keys with the backup server. The path to the private key file should be specified in the config file. Setup guide: `http://www.linuxproblem.org/art_9.html`
+## Installation
+`install.sh` supports Debian/Ubuntu via `apt-get` and optionally installs database client tools. It can install a systemd service/timer for nightly backups.
 
-3. Now we will create one or more config files to use. Normally you would like to have one config file for doing full backups and one for doing incremental. We will be using the existing `config-xxx.json.example` as templates. 
-4. Copy `config-full.json.example` to `config-full.json` and `config-inc.json.example` to `config-inc.json`. 
-5. Most options are hopefully pretty self-explanatory. Fill in `backup_server_address` and the authentication information depending on method. Set `ssh_authentication_method` to `pre-shared keys` or `password` depending on what you chose. If you are running with pre-shared keys you need to specify the `ssh_identity_file`. If you using password you, obviously, need to specify `ssh_password`.
-6. Define the sections in each file. This is hopefully pretty self-explanatory. You define a section for each file area/path (or database) you wish to backup. Supported databases are postgres or mysql. In most cases you probably want to backup the same sections for both the full and incremental backups, so the only difference between the files then end up being in what `backup-type` is specified in each section.
+1. Run `sudo ./install.sh`.
+2. Configure SSH authentication to the backup destination (password or pre-shared keys).
+3. Update `config.json` with your server address, auth, sections, and schedule.
 
-7. Edit the files `humbackup_full_backups_cron` and `humbackup_incremental_backups_cron` to make sure they have the correct path to the humbackup directory. If you install location is `/home/humbackup` you don´t need to do anything. 
-8. Move the cron files to whatever is the appropriate cron directory. Suggested: Move `humbackup_full_backups_cron` to `/etc/cron.monthly` and `humbackup_incremental_backups_cron` to `/etc/cron.daily`. For montly full backups and daily incremental backups, obviously. Note that you can also specify `full_backups_to_keep` in the config files.
+Note: `backup.py` sets `TMPDIR=/data/duplicity-cache`. Ensure this path exists and is writable for the backup user.
 
-## Restoring backups
-Restoring a backup should be as easy as executing: `./restory.py --config *config file containing the section you wish to restore* --section *section to restore* --destination *where to restore to* --time *what date to restore*`
+## Configuration
+The provided `config.json.example` documents the full schema. Key settings:
+- `backup_server_address`, `backup_server_user` are required.
+- `ssh_authentication_method` is `password` or `pre-shared keys`.
+- `ssh_identity_file` is required for pre-shared keys.
+- `ssh_password` is used for password auth (Duplicity reads it from `BACKEND_PASSWORD`/`FTP_PASSWORD`).
+- `lock_file` prevents concurrent runs. If the directory is not writable, the script exits.
+- `status_file` tracks last run timestamps and per-section state.
+- `log_file` controls where the main log is written. Adjust `lock_file`, `status_file`, and `log_file` if you are not running as root.
+- `duplicity_options` applies to backup and restore unless overridden by `restore_options` (string or list).
+- `ssh_auto_accept_host_key`, `ssh_known_hosts_file`, and `ssh_strict_host_key_checking` customize SSH host key handling.
+- `use_encryption` and `encryption_key_id` control GPG encryption.
+
+### Sections
+Each entry in `sections` defines a backup target.
+
+Directory section fields:
+`type` must be `directory`.
+`path` is the filesystem path to back up.
+
+Database section fields:
+`type` must be `database`.
+`db_type` must be `postgresql` or `mysql`.
+`db_dump_location` is a writable directory for dumps.
+`username`, `password`, `port` are database credentials.
+
+## Usage
+Run backups:
+`./backup.py --config /path/to/config.json backup`
+
+Limit to one section:
+`./backup.py --config /path/to/config.json --section home backup`
+
+Dry run:
+`./backup.py --config /path/to/config.json --dry-run backup`
+
+Force a run even if not due:
+`./backup.py --config /path/to/config.json backup --force`
+
+Restore a section:
+`./backup.py --config /path/to/config.json --section etc restore --destination /tmp/restore`
+
+Restore a point in time:
+`./backup.py --config /path/to/config.json --section home restore --destination /tmp/restore --date 2024-12-01`
+
+Show status:
+`./backup.py --config /path/to/config.json status`
+
+## Scheduling and retention
+Scheduling is driven by the systemd timer installed by `install.sh`. The timer runs the backup job nightly (between 00:00 and 04:00 with randomized delay), and `backup.py` decides whether a full or incremental backup is due based on the schedule in `config.json`.
+
+Schedule settings in `config.json`:
+- `schedule.full_backup_interval` controls how often full backups are created (e.g. `3mo`).
+- `schedule.incremental_interval` controls how often incrementals are created.
+- `schedule.expected_run_interval` is used to warn if the runner is overdue.
+- `schedule.missed_backup_grace` adds a grace period before warnings.
+- `full_backups_to_keep` controls how many full chains to retain.
+- `remove_older_than` prunes backups older than a duration (e.g. `1y`, `6mo`, `90d`).
+
+Intervals accept `d`, `w`, or `mo` suffixes (and plain numbers are days). Use `none`, `disabled`, or `off` to disable an interval. You can override intervals per section with `full_backup_interval`, `incremental_interval`, or `missed_backup_grace`.
+
+## Reporting
+Configure email in `config.json` under `email`. Humbackup can send on success, warning, and error conditions.
 
 ## Encryption
-If you are a brave person and are going to use encrypted backups, you need to setup gpg with `gpg --gen-key` and enter this key_id in any config files you're using. Also remember to store a copy of the gpg key somewhere else than on the server being backed up. 
+Enable encryption by setting `use_encryption: true` and providing `encryption_key_id`. Generate a key with `gpg --gen-key` and keep an external copy of the private key.
 
 ## Troubleshooting
-`not a valid RSA private key file`
-  * Convert RSA key to older format with `ssh-keygen -p -m PEM -f ~/.ssh/id_rsa`
+If you see `not a valid RSA private key file`, convert the key with `ssh-keygen -p -m PEM -f ~/.ssh/id_rsa`.
   
