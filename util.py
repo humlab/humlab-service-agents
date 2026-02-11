@@ -16,9 +16,10 @@ def importConfig(fileName):
 
 def setup_logger(log_file=None, log_level="INFO"):
 	logger = logging.getLogger("humbackup")
-	if logger.handlers:
-		return logger
-
+	
+	# Clear any existing handlers to avoid duplicates
+	logger.handlers.clear()
+	
 	level = getattr(logging, str(log_level).upper(), logging.INFO)
 	logger.setLevel(level)
 
@@ -28,12 +29,16 @@ def setup_logger(log_file=None, log_level="INFO"):
 	logger.addHandler(stream_handler)
 
 	if log_file:
-		log_dir = os.path.dirname(log_file)
-		if log_dir:
-			os.makedirs(log_dir, exist_ok=True)
-		file_handler = logging.FileHandler(log_file)
-		file_handler.setFormatter(formatter)
-		logger.addHandler(file_handler)
+		try:
+			log_dir = os.path.dirname(log_file)
+			if log_dir:
+				os.makedirs(log_dir, exist_ok=True)
+			file_handler = logging.FileHandler(log_file)
+			file_handler.setFormatter(formatter)
+			logger.addHandler(file_handler)
+		except Exception as e:
+			logger.warning("Unable to create log file %s: %s", log_file, e)
+			logger.warning("Logging will only go to console")
 
 	return logger
 

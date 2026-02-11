@@ -365,7 +365,12 @@ def run_backup(args, config, logger):
 				backup_type = ""
 			else:
 				skipped.append(section_name)
-				logger.info("Skipping %s - not due yet", section_name)
+				next_full = next_due(last_full, section_full_interval) if last_full and section_full_interval else None
+				next_inc = next_due(last_backup, section_inc_interval) if last_backup and section_inc_interval else None
+				if next_inc:
+					logger.info("Skipping %s - not due yet (next backup: %s)", section_name, to_iso(next_inc))
+				else:
+					logger.info("Skipping %s - not due yet", section_name)
 				return
 
 		cmd = ["duplicity"]
@@ -373,11 +378,15 @@ def run_backup(args, config, logger):
 			cmd.append(backup_type)
 		cmd += duplicity_options + [source, target]
 
+		logger.info("Running %s backup for section: %s", backup_type if backup_type else "incremental", section_name)
 		rc, _, _ = run_cmd(cmd, logger, env=env)
 		if rc != 0:
+			logger.error("Backup FAILED for section: %s", section_name)
 			errors.append(section_name)
 			section_state["last_result"] = "error"
 			return
+		else:
+			logger.info("Backup completed successfully for section: %s", section_name)
 
 		section_state["last_backup"] = to_iso(now)
 		section_state["last_result"] = "success"
@@ -404,6 +413,14 @@ def run_backup(args, config, logger):
 			warnings.append(section_name + " full backup overdue")
 
 	try:
+		logger.info("="*60)
+		logger.info("Starting backup run at %s", now.isoformat())
+		if selected_section:
+			logger.info("Running for section: %s", selected_section)
+		else:
+			logger.info("Running for all sections")
+		logger.info("="*60)
+		
 		if lockfile:
 			with open(lockfile, "w") as f:
 				f.write(str(os.getpid()))
@@ -417,6 +434,13 @@ def run_backup(args, config, logger):
 		if is_overdue(previous_last_run, expected_run_interval, missed_grace, now):
 			warnings.append("Backup runner overdue")
 
+		logger.info("="*60)
+		logger.info("Backup Run Summary:")
+		logger.info("  Successful: %d (%s)", len(successes), ", ".join(successes) if successes else "none")
+		logger.info("  Skipped: %d (%s)", len(skipped), ", ".join(skipped) if skipped else "none")
+		logger.info("  Errors: %d (%s)", len(errors), ", ".join(errors) if errors else "none")
+		logger.info("  Warnings: %d (%s)", len(warnings), "; ".join(warnings) if warnings else "none")
+		
 		if warnings:
 			logger.warning("Warnings: %s", "; ".join(warnings))
 		if errors:
@@ -450,7 +474,16 @@ def run_backup(args, config, logger):
 		if lockfile and os.path.isfile(lockfile):
 			os.remove(lockfile)
 
-	logger.info("Humbackup run completed")
+	end_time = utc_now()
+	duration = (end_time - now).total_seconds()
+	
+	if errors:
+		logger.error("Humbackup run FAILED with %d error(s) after %.1f seconds", len(errors), duration)
+	elif warnings:
+		logger.warning("Humbackup run completed with %d warning(s) after %.1f seconds", len(warnings), duration)
+	else:
+		logger.info("Humbackup run completed SUCCESSFULLY after %.1f seconds", duration)
+	logger.info("="*60)
 
 
 def run_restore(args, config, logger):
@@ -483,14 +516,25 @@ def run_restore(args, config, logger):
 		duplicity_options += ["--time", args.date]
 
 	cmd = ["duplicity", "restore"] + duplicity_options + [target, destination]
-	logger.info("Restoring section %s to %s", section_name, destination)
+	logger.info("="*60)
+	logger.info("Starting restore operation")
+	logger.info("Section: %s", section_name)
+	logger.info("Destination: %s", destination)
+	if args.date:
+		logger.info("Restore time: %s", args.date)
+	logger.info("="*60)
 
 	env = build_env(config)
 	rc, _, _ = run_cmd(cmd, logger, env=env)
 	if rc != 0:
-		logger.error("Restore failed for section %s", section_name)
+		logger.error("="*60)
+		logger.error("Restore FAILED for section %s", section_name)
+		logger.error("="*60)
 		sys.exit(1)
-	logger.info("Restore completed")
+	logger.info("="*60)
+	logger.info("Restore completed SUCCESSFULLY")
+	logger.info("Files restored to: %s", destination)
+	logger.info("="*60)
 
 
 def run_status(args, config, logger):

@@ -9,7 +9,6 @@
   "ssh_strict_host_key_checking": "",
   "lock_file": "/var/backup.lock",
   "status_file": "/var/lib/humbackup/status.json",
-  "log_file": "/var/log/humbackup.log",
   "log_level": "INFO",
   "use_encryption": false,
   "encryption_key_id": "",
