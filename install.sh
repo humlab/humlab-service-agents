@@ -3,6 +3,7 @@ set -euo pipefail
 
 APP_NAME="humbackup"
 DEFAULT_PREFIX="/opt/humbackup"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -n "${PREFIX+x}" ]; then
   PREFIX_ENV_SET=1
 else
@@ -69,39 +70,43 @@ mkdir -p "${PREFIX}"
 echo "Copying files to ${PREFIX}"
 TEMP_CONFIG=""
 TEMP_LOGS_DIR=""
-if [ -f "${PREFIX}/config.json" ]; then
-  TEMP_CONFIG="$(mktemp)"
-  cp "${PREFIX}/config.json" "${TEMP_CONFIG}"
-fi
-if [ -d "${PREFIX}/logs" ] || ls "${PREFIX}"/*.log >/dev/null 2>&1; then
-  TEMP_LOGS_DIR="$(mktemp -d)"
-  if [ -d "${PREFIX}/logs" ]; then
-    cp -a "${PREFIX}/logs" "${TEMP_LOGS_DIR}/"
+if [ "${PREFIX}" != "${SCRIPT_DIR}" ]; then
+  if [ -f "${PREFIX}/config.json" ]; then
+    TEMP_CONFIG="$(mktemp)"
+    cp "${PREFIX}/config.json" "${TEMP_CONFIG}"
   fi
-  for LOGFILE in "${PREFIX}"/*.log; do
-    if [ -f "$LOGFILE" ]; then
-      cp -a "$LOGFILE" "${TEMP_LOGS_DIR}/"
+  if [ -d "${PREFIX}/logs" ] || ls "${PREFIX}"/*.log >/dev/null 2>&1; then
+    TEMP_LOGS_DIR="$(mktemp -d)"
+    if [ -d "${PREFIX}/logs" ]; then
+      cp -a "${PREFIX}/logs" "${TEMP_LOGS_DIR}/"
     fi
-  done
-fi
-
-cp -a /home/johan/humbackup/* "${PREFIX}/"
-
-if [ -n "${TEMP_CONFIG}" ] && [ -f "${TEMP_CONFIG}" ]; then
-  cp "${TEMP_CONFIG}" "${PREFIX}/config.json"
-  rm -f "${TEMP_CONFIG}"
-fi
-if [ -n "${TEMP_LOGS_DIR}" ] && [ -d "${TEMP_LOGS_DIR}" ]; then
-  if [ -d "${TEMP_LOGS_DIR}/logs" ]; then
-    rm -rf "${PREFIX}/logs"
-    cp -a "${TEMP_LOGS_DIR}/logs" "${PREFIX}/"
+    for LOGFILE in "${PREFIX}"/*.log; do
+      if [ -f "$LOGFILE" ]; then
+        cp -a "$LOGFILE" "${TEMP_LOGS_DIR}/"
+      fi
+    done
   fi
-  for LOGFILE in "${TEMP_LOGS_DIR}"/*.log; do
-    if [ -f "$LOGFILE" ]; then
-      cp -a "$LOGFILE" "${PREFIX}/"
+
+  cp -a "${SCRIPT_DIR}"/* "${PREFIX}/"
+
+  if [ -n "${TEMP_CONFIG}" ] && [ -f "${TEMP_CONFIG}" ]; then
+    cp "${TEMP_CONFIG}" "${PREFIX}/config.json"
+    rm -f "${TEMP_CONFIG}"
+  fi
+  if [ -n "${TEMP_LOGS_DIR}" ] && [ -d "${TEMP_LOGS_DIR}" ]; then
+    if [ -d "${TEMP_LOGS_DIR}/logs" ]; then
+      rm -rf "${PREFIX}/logs"
+      cp -a "${TEMP_LOGS_DIR}/logs" "${PREFIX}/"
     fi
-  done
-  rm -rf "${TEMP_LOGS_DIR}"
+    for LOGFILE in "${TEMP_LOGS_DIR}"/*.log; do
+      if [ -f "$LOGFILE" ]; then
+        cp -a "$LOGFILE" "${PREFIX}/"
+      fi
+    done
+    rm -rf "${TEMP_LOGS_DIR}"
+  fi
+else
+  echo "Install prefix matches script directory; skipping file copy."
 fi
 
 chmod +x "${PREFIX}/backup.py"
@@ -113,6 +118,7 @@ if [ ! -f "${PREFIX}/config.json" ]; then
 fi
 
 if [ -f "${PREFIX}/config.json" ]; then
+  chmod 600 "${PREFIX}/config.json"
   python3 - <<PY
 import json
 import os
