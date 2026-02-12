@@ -16,7 +16,7 @@ import threading
 
 from util import add_file_handler, importConfig, read_state, send_email, setup_logger, write_state
 
-VERSION = "3.0.0"
+VERSION = "3.0.1"
 TESTMODE = False
 
 os.environ['TMPDIR'] = "/data/duplicity-cache"
