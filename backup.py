@@ -401,11 +401,16 @@ def run_backup(args, config, logger):
 			if full_backups_to_keep:
 				clean_cmd = ["duplicity", "remove-all-but-n-full", str(full_backups_to_keep), "--force"] + duplicity_options + [target]
 				run_cmd(clean_cmd, logger, env=env)
+			# Only run remove-older-than if we're keeping at least 1 full backup
+			# This prevents accidentally deleting ALL backups if the only backup is old
 			if remove_older_than:
-				duration = duration_for_duplicity(remove_older_than)
-				if duration:
-					clean_cmd = ["duplicity", "remove-older-than", duration, "--force"] + duplicity_options + [target]
-					run_cmd(clean_cmd, logger, env=env)
+				if not full_backups_to_keep or full_backups_to_keep < 1:
+					logger.warning("Skipping remove-older-than for %s: full_backups_to_keep must be >= 1 to prevent deleting all backups", section_name)
+				else:
+					duration = duration_for_duplicity(remove_older_than)
+					if duration:
+						clean_cmd = ["duplicity", "remove-older-than", duration, "--force"] + duplicity_options + [target]
+						run_cmd(clean_cmd, logger, env=env)
 
 		if is_overdue(last_backup, section_inc_interval, section_grace, now):
 			warnings.append(section_name + " backup overdue")
@@ -612,16 +617,21 @@ def run_cleanup(args, config, logger):
 				errors.append(section_name)
 				success = False
 		
+		# Only run remove-older-than if we're keeping at least 1 full backup
+		# This prevents accidentally deleting ALL backups if the only backup is old
 		if remove_older_than and success:
-			duration = duration_for_duplicity(remove_older_than)
-			if duration:
-				clean_cmd = ["duplicity", "remove-older-than", duration, "--force"] + duplicity_options + [target]
-				logger.info("Removing backups older than %s...", remove_older_than)
-				rc, _, _ = run_cmd(clean_cmd, logger, env=env)
-				if rc != 0:
-					logger.error("Failed to remove old backups for section: %s", section_name)
-					errors.append(section_name)
-					success = False
+			if not full_backups_to_keep or full_backups_to_keep < 1:
+				logger.warning("Skipping remove-older-than for %s: full_backups_to_keep must be >= 1 to prevent deleting all backups", section_name)
+			else:
+				duration = duration_for_duplicity(remove_older_than)
+				if duration:
+					clean_cmd = ["duplicity", "remove-older-than", duration, "--force"] + duplicity_options + [target]
+					logger.info("Removing backups older than %s...", remove_older_than)
+					rc, _, _ = run_cmd(clean_cmd, logger, env=env)
+					if rc != 0:
+						logger.error("Failed to remove old backups for section: %s", section_name)
+						errors.append(section_name)
+						success = False
 		
 		if success:
 			logger.info("Cleanup completed successfully for section: %s", section_name)
