@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -B
 
 ############################
 # All backups are run as often as this script (defined by cron scheduling).
@@ -557,6 +557,90 @@ def run_status(args, config, logger):
 		print("  last_result: " + str(info.get("last_result")))
 
 
+def run_cleanup(args, config, logger):
+	validate_config(config, logger)
+	
+	selected_section = args.section
+	full_backups_to_keep = config.get("full_backups_to_keep")
+	remove_older_than = config.get("remove_older_than")
+	
+	if isinstance(full_backups_to_keep, str) and full_backups_to_keep.lower() == "none":
+		full_backups_to_keep = None
+	if isinstance(remove_older_than, str) and remove_older_than.lower() == "none":
+		remove_older_than = None
+	
+	if not full_backups_to_keep and not remove_older_than:
+		logger.error("No cleanup settings configured. Set full_backups_to_keep or remove_older_than in config.json")
+		sys.exit(1)
+	
+	logger.info("="*60)
+	logger.info("Starting cleanup operation")
+	if selected_section:
+		logger.info("Target section: %s", selected_section)
+	else:
+		logger.info("Target: all sections")
+	if full_backups_to_keep:
+		logger.info("Will keep %d full backup(s)", full_backups_to_keep)
+	if remove_older_than:
+		logger.info("Will remove backups older than: %s", remove_older_than)
+	logger.info("="*60)
+	
+	duplicity_options = build_common_options(config, for_backup=True)
+	env = build_env(config)
+	backup_server_address = config.get("backup_server_address")
+	backup_server_user = config.get("backup_server_user")
+	
+	cleaned_count = 0
+	errors = []
+	
+	for section in config.get("sections", []):
+		section_name = section.get("name")
+		if selected_section and selected_section != section_name:
+			continue
+		
+		logger.info("Cleaning up section: %s", section_name)
+		target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + section_name
+		
+		success = True
+		
+		if full_backups_to_keep:
+			clean_cmd = ["duplicity", "remove-all-but-n-full", str(full_backups_to_keep), "--force"] + duplicity_options + [target]
+			logger.info("Removing old full backups (keeping %d)...", full_backups_to_keep)
+			rc, _, _ = run_cmd(clean_cmd, logger, env=env)
+			if rc != 0:
+				logger.error("Failed to remove old full backups for section: %s", section_name)
+				errors.append(section_name)
+				success = False
+		
+		if remove_older_than and success:
+			duration = duration_for_duplicity(remove_older_than)
+			if duration:
+				clean_cmd = ["duplicity", "remove-older-than", duration, "--force"] + duplicity_options + [target]
+				logger.info("Removing backups older than %s...", remove_older_than)
+				rc, _, _ = run_cmd(clean_cmd, logger, env=env)
+				if rc != 0:
+					logger.error("Failed to remove old backups for section: %s", section_name)
+					errors.append(section_name)
+					success = False
+		
+		if success:
+			logger.info("Cleanup completed successfully for section: %s", section_name)
+			cleaned_count += 1
+	
+	logger.info("="*60)
+	logger.info("Cleanup Summary:")
+	logger.info("  Cleaned: %d section(s)", cleaned_count)
+	logger.info("  Errors: %d (%s)", len(errors), ", ".join(errors) if errors else "none")
+	
+	if errors:
+		logger.error("Cleanup FAILED for %d section(s)", len(errors))
+		logger.info("="*60)
+		sys.exit(1)
+	else:
+		logger.info("Cleanup completed SUCCESSFULLY")
+		logger.info("="*60)
+
+
 def find_default_config():
 	candidates = [
 		"/etc/humbackup/config.json",
@@ -578,6 +662,8 @@ def parse_args():
   backup.py --config /home/humbackup/config.json --section etc restore --destination /tmp/restore
   backup.py --config /home/humbackup/config.json --section home restore --destination /tmp/restore --date 2024-12-01
   backup.py --config /home/humbackup/config.json status
+  backup.py --config /home/humbackup/config.json cleanup
+  backup.py --config /home/humbackup/config.json --section home cleanup
 """
 
 	parser = argparse.ArgumentParser(
@@ -602,6 +688,9 @@ def parse_args():
 
 	status_parser = subparsers.add_parser("status", help="Show last backup status")
 	status_parser.set_defaults()
+
+	cleanup_parser = subparsers.add_parser("cleanup", help="Remove old backups according to retention policies")
+	cleanup_parser.set_defaults()
 
 	args = parser.parse_args()
 	if args.command is None:
@@ -631,6 +720,7 @@ def main():
 	except Exception:
 		logger.warning("Unable to write run log to %s", run_log)
 	logger.info("Humbackup version %s starting", VERSION)
+	logger.info("Using config file: %s", args.config)
 
 	if args.command == "backup":
 		run_backup(args, config, logger)
@@ -640,6 +730,9 @@ def main():
 		return
 	if args.command == "status":
 		run_status(args, config, logger)
+		return
+	if args.command == "cleanup":
+		run_cleanup(args, config, logger)
 		return
 
 	logger.error("Unknown command: %s", args.command)
