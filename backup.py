@@ -16,7 +16,7 @@ import threading
 
 from util import add_file_handler, importConfig, read_state, send_email, setup_logger, write_state
 
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 TESTMODE = False
 
 os.environ['TMPDIR'] = "/data/duplicity-cache"
@@ -162,7 +162,7 @@ def build_common_options(config, for_backup):
 	if for_backup:
 		options += ["--exclude-other-filesystems", "--volsize", "1000", "--archive-dir=/data/duplicity-cache"]
 	else:
-		options += ["--volsize", "100", "--gpg-options", "--compress-level=1"]
+		options += ["--volsize", "100", "--gpg-options=--compress-level=1"]
 
 	use_encryption = config.get("use_encryption")
 	if not use_encryption:
