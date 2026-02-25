@@ -492,16 +492,31 @@ def run_backup(args, config, logger):
 
 
 def run_restore(args, config, logger):
-	validate_config(config, logger)
 	check_duplicity(logger)
 
-	if not args.section:
-		logger.error("Restore requires --section")
+	if not args.section and not args.source_section:
+		logger.error("Restore requires --section (or --source-section for a cross-server restore)")
 		sys.exit(1)
 
-	section = find_section(config, args.section)
-	if not section:
-		logger.error("Section not found: %s", args.section)
+	# --source-section overrides the remote backup path; falls back to --section
+	source_section_name = args.source_section if args.source_section else args.section
+
+	# Only look up the section in the local config when not doing a cross-server
+	# restore, because the other server's sections may not exist here.
+	if not args.source_section:
+		section = find_section(config, args.section)
+		if not section:
+			logger.error("Section not found: %s", args.section)
+			sys.exit(1)
+
+	backup_server_address = config.get("backup_server_address")
+	backup_server_user = args.source_user if args.source_user else config.get("backup_server_user")
+
+	if not backup_server_address:
+		logger.error("Missing backup_server_address in config")
+		sys.exit(1)
+	if not backup_server_user:
+		logger.error("Missing backup_server_user in config and --source-user not provided")
 		sys.exit(1)
 
 	destination = args.destination
@@ -511,10 +526,7 @@ def run_restore(args, config, logger):
 
 	os.makedirs(destination, exist_ok=True)
 
-	backup_server_address = config.get("backup_server_address")
-	backup_server_user = config.get("backup_server_user")
-	section_name = section.get("name")
-	target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + section_name
+	target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + source_section_name
 
 	duplicity_options = build_common_options(config, for_backup=False)
 	if args.date:
@@ -523,17 +535,26 @@ def run_restore(args, config, logger):
 	cmd = ["duplicity", "restore"] + duplicity_options + [target, destination]
 	logger.info("="*60)
 	logger.info("Starting restore operation")
-	logger.info("Section: %s", section_name)
+	if args.source_section or args.source_user or args.source_password:
+		logger.info("Mode: cross-server restore")
+		if args.source_user:
+			logger.info("Source user: %s", args.source_user)
+		# Never log source_password
+	logger.info("Source section: %s", source_section_name)
 	logger.info("Destination: %s", destination)
 	if args.date:
 		logger.info("Restore time: %s", args.date)
 	logger.info("="*60)
 
 	env = build_env(config)
+	if args.source_password:
+		env["BACKEND_PASSWORD"] = args.source_password
+		env["FTP_PASSWORD"] = args.source_password
+
 	rc, _, _ = run_cmd(cmd, logger, env=env)
 	if rc != 0:
 		logger.error("="*60)
-		logger.error("Restore FAILED for section %s", section_name)
+		logger.error("Restore FAILED for section %s", source_section_name)
 		logger.error("="*60)
 		sys.exit(1)
 	logger.info("="*60)
@@ -671,6 +692,7 @@ def parse_args():
   backup.py --config /home/humbackup/config.json backup --force
   backup.py --config /home/humbackup/config.json --section etc restore --destination /tmp/restore
   backup.py --config /home/humbackup/config.json --section home restore --destination /tmp/restore --date 2024-12-01
+  backup.py --config /home/humbackup/config.json restore --destination /tmp/restore --source-section home --source-user serverb --source-password 's3cr3t'
   backup.py --config /home/humbackup/config.json status
   backup.py --config /home/humbackup/config.json cleanup
   backup.py --config /home/humbackup/config.json --section home cleanup
@@ -695,6 +717,9 @@ def parse_args():
 	restore_parser = subparsers.add_parser("restore", help="Restore a section")
 	restore_parser.add_argument("--destination", required=True, help="Destination path for restore")
 	restore_parser.add_argument("--date", help="Restore time (e.g. 2024-12-01 or '1W')")
+	restore_parser.add_argument("--source-section", dest="source_section", help="Remote section name to restore from (overrides --section for the backup path; allows restoring another server's backups)")
+	restore_parser.add_argument("--source-user", dest="source_user", help="SSH username for the backup source (overrides backup_server_user in config)")
+	restore_parser.add_argument("--source-password", dest="source_password", help="SSH password for the backup source (overrides ssh_password in config)")
 
 	status_parser = subparsers.add_parser("status", help="Show last backup status")
 	status_parser.set_defaults()
