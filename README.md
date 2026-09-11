@@ -13,7 +13,7 @@ If you omit `--config`, the script searches (in order): `/etc/humbackup/config.j
 ## Overview
 Humbackup is a Python wrapper around Duplicity. It reads a single `config.json` with one or more backup "sections" (directories or databases), decides what is due based on your schedule, and runs full or incremental backups accordingly. It also writes status metadata and can email warnings or errors.
 
-Current version: `4.1.0`.
+Current version: `4.2.0`.
 
 ## Installation
 `install.sh` supports Debian/Ubuntu via `apt-get` and optionally installs database client tools. It can install a systemd service/timer for nightly backups.
