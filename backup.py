@@ -31,7 +31,7 @@ from util import (
 	write_state,
 )
 
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 TESTMODE = False
 
 os.environ['TMPDIR'] = "/data/duplicity-cache"
@@ -1127,7 +1127,12 @@ def main():
 		# The real logger needs the config, so bring up a default one purely to
 		# record why the config could not be read. Otherwise this is a bare
 		# traceback on stderr that reaches no log file at all.
-		setup_logger(None, "INFO").error("Unable to read config file %s: %s", args.config, exc)
+		startup_logger = setup_logger(None, "INFO")
+		startup_logger.error("Unable to read config file %s: %s", args.config, exc)
+		if isinstance(exc, PermissionError):
+			# The installer leaves config.json mode 600 and root-owned, so this
+			# is what a non-root invocation of the documented commands hits.
+			startup_logger.error("Humbackup runs as root; retry the same command with sudo.")
 		sys.exit(1)
 	register_secrets(config, getattr(args, "source_password", None))
 	logger = setup_logger(config.get("log_file"), config.get("log_level", "INFO"))

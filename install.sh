@@ -318,7 +318,7 @@ if [ "${IS_UPGRADE}" -eq 1 ]; then
   echo "  - re-read any line above marked '!'"
 else
   echo "Installation complete (version ${NEW_VERSION})."
-  echo "Please edit ${PREFIX}/config.json and fill out your settings before running backups."
+  echo "Please edit ${PREFIX}/config.json as root and fill out your settings before running backups."
 fi
 
 if [ -n "${CRON_MATCHES}" ]; then
@@ -334,4 +334,6 @@ fi
 
 echo
 echo "Check the result with:"
-echo "  ${PREFIX}/backup.py --config ${PREFIX}/config.json status"
+echo "  sudo ${PREFIX}/backup.py --config ${PREFIX}/config.json status"
+echo "(Humbackup runs as root: config.json is mode 600 and ${LOG_DIR} is root-only,"
+echo " so the same command without sudo cannot read either.)"
