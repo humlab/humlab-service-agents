@@ -33,7 +33,7 @@ What it does:
 3. **Migrates `config.json` in place**, keeping every value you have set and filling in only what is missing. The original is saved alongside it as `config.json.bak-<timestamp>`. A 1.x `config-full.json` is adopted as `config.json` automatically.
 4. **Cleans up what older versions left behind**: obsolete lock files, 1.x's separate `restore.py` (now `backup.py restore`), and stray run logs in the install directory.
 5. **Updates the systemd units** without prompting when they already exist, and adds `humbackup-failure@.service`.
-6. **Warns if Humbackup also appears in cron.** 1.x was cron-driven; leaving those entries alongside the systemd timer runs every backup twice.
+6. **Retires the old cron entries.** 1.x was cron-driven; leaving those alongside the systemd timer runs every backup twice. A drop-in under `/etc/cron.d` or `/etc/cron.{hourly,daily,weekly,monthly}` that runs Humbackup and nothing else is disabled for you (after a `[Y/n]` prompt) by renaming it to `<name>.disabled-by-humbackup` - cron and `run-parts` both skip a filename containing a dot, and `mv` puts it back if you disagree. This only happens once the systemd timer is actually running; if you skipped systemd, cron is still your schedule and is left alone. `/etc/crontab`, root's crontab, and any drop-in that also runs unrelated jobs are only reported, since removing the Humbackup lines there is an edit, not a deletion.
 
 The migration is additive and idempotent, so re-running the installer is safe and reports "already current".
 
@@ -56,7 +56,7 @@ To convert a 1.x config into a separate new file instead of migrating in place:
 Every prompt can be preset in the environment, so a fleet can be upgraded without interaction:
 
 ```
-PREFIX=/opt/humbackup INSTALL_PG=n INSTALL_MY=n INSTALL_SYSTEMD=Y sudo -E ./install.sh < /dev/null
+PREFIX=/opt/humbackup INSTALL_PG=n INSTALL_MY=n INSTALL_SYSTEMD=Y DISABLE_CRON=Y sudo -E ./install.sh < /dev/null
 ```
 
 ### After upgrading

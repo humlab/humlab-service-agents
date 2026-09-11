@@ -228,15 +228,43 @@ fi
 
 # 1.x was driven by cron. Leaving those entries in place alongside the systemd
 # timer runs every backup twice.
-CRON_MATCHES=""
-for CRON_FILE in /etc/crontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/*; do
+#
+# A drop-in file that runs Humbackup and nothing else belongs to us and can be
+# retired once the timer is in place. /etc/crontab and the root crontab are
+# shared with every other job on the machine, and so is a drop-in that also
+# does unrelated work: those are only ever reported.
+CRON_OWNED=""
+CRON_SHARED=""
+CRON_ROOT_CRONTAB=0
+
+cron_runs_only_humbackup() {
+  local body
+  # Strip comments, blank lines and the SHELL=/PATH=/MAILTO= preamble; what is
+  # left is the actual work the file does.
+  body="$(grep -vE '^[[:space:]]*(#|$)' "$1" | grep -vE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=' || true)"
+  [ -n "${body}" ] || return 1
+  local leftover
+  leftover="$(printf '%s\n' "${body}" | grep -vE 'humbackup|backup\.py' || true)"
+  [ -z "${leftover}" ]
+}
+
+for CRON_FILE in /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/*; do
   [ -f "${CRON_FILE}" ] || continue
-  if grep -qsE "humbackup|backup\.py" "${CRON_FILE}"; then
-    CRON_MATCHES="${CRON_MATCHES} ${CRON_FILE}"
+  case "${CRON_FILE}" in
+    *.disabled-by-humbackup) continue ;;
+  esac
+  grep -qsE "humbackup|backup\.py" "${CRON_FILE}" || continue
+  if cron_runs_only_humbackup "${CRON_FILE}"; then
+    CRON_OWNED="${CRON_OWNED} ${CRON_FILE}"
+  else
+    CRON_SHARED="${CRON_SHARED} ${CRON_FILE}"
   fi
 done
+if [ -f /etc/crontab ] && grep -qsE "humbackup|backup\.py" /etc/crontab; then
+  CRON_SHARED="${CRON_SHARED} /etc/crontab"
+fi
 if crontab -l 2>/dev/null | grep -qsE "humbackup|backup\.py"; then
-  CRON_MATCHES="${CRON_MATCHES} (root crontab)"
+  CRON_ROOT_CRONTAB=1
 fi
 
 LOG_DIR="/var/log/humbackup"
@@ -244,6 +272,7 @@ echo "Creating log directory ${LOG_DIR}"
 mkdir -p "${LOG_DIR}"
 chmod 750 "${LOG_DIR}"
 
+SYSTEMD_ENABLED=0
 EXISTING_UNITS=0
 if [ -f /etc/systemd/system/humbackup.service ] || [ -f /etc/systemd/system/humbackup.timer ]; then
   EXISTING_UNITS=1
@@ -303,10 +332,39 @@ EOF
       systemctl daemon-reload
       systemctl enable humbackup.timer
       systemctl start humbackup.timer
+      SYSTEMD_ENABLED=1
       echo "systemd timer enabled. Check with: systemctl status humbackup.timer"
     fi
     ;;
 esac
+
+if [ "${SYSTEMD_ENABLED}" -eq 1 ] && [ -n "${CRON_OWNED}" ]; then
+  echo
+  echo "These cron entries run Humbackup and nothing else:"
+  for CRON_HIT in ${CRON_OWNED}; do
+    echo "  ${CRON_HIT}"
+  done
+  echo "The systemd timer owns the schedule now, so leaving them runs every backup twice."
+  if [ -z "${DISABLE_CRON+x}" ]; then
+    read -r -p "Disable them? [Y/n] " DISABLE_CRON || DISABLE_CRON="Y"
+  fi
+  case "${DISABLE_CRON:-Y}" in
+    n|N|no|NO)
+      echo "Leaving them in place."
+      CRON_SHARED="${CRON_SHARED} ${CRON_OWNED}"
+      ;;
+    *)
+      # Renamed rather than deleted: both cron and run-parts skip a filename
+      # containing a dot, so the job is inert, and an admin who disagrees can
+      # move it straight back.
+      for CRON_HIT in ${CRON_OWNED}; do
+        mv "${CRON_HIT}" "${CRON_HIT}.disabled-by-humbackup"
+        echo "  disabled ${CRON_HIT} (renamed to ${CRON_HIT}.disabled-by-humbackup)"
+      done
+      ;;
+  esac
+  CRON_OWNED=""
+fi
 
 NEW_VERSION="$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${PREFIX}/backup.py" | head -n1)"
 printf '%s\n' "${NEW_VERSION}" > "${PREFIX}/.humbackup-version"
@@ -321,15 +379,26 @@ else
   echo "Please edit ${PREFIX}/config.json as root and fill out your settings before running backups."
 fi
 
-if [ -n "${CRON_MATCHES}" ]; then
+if [ -n "${CRON_OWNED}" ]; then
   echo
-  echo "WARNING: Humbackup also appears in cron:"
-  for CRON_HIT in ${CRON_MATCHES}; do
+  echo "NOTE: systemd was not set up, so cron is still your only schedule:"
+  for CRON_HIT in ${CRON_OWNED}; do
+    echo "        ${CRON_HIT}"
+  done
+  echo "      These were left alone. Point them at the wrappers shipped here if they are stale."
+fi
+
+if [ -n "${CRON_SHARED}" ] || [ "${CRON_ROOT_CRONTAB}" -eq 1 ]; then
+  echo
+  echo "WARNING: Humbackup is also referenced by cron entries this installer will not touch:"
+  for CRON_HIT in ${CRON_SHARED}; do
     echo "           ${CRON_HIT}"
   done
-  echo "         Humbackup 3.x is scheduled by the systemd timer. Leaving these in place"
-  echo "         will run every backup twice. Remove them unless you schedule with cron"
-  echo "         on purpose - in which case update them to the fixed wrappers shipped here."
+  if [ "${CRON_ROOT_CRONTAB}" -eq 1 ]; then
+    echo "           root's crontab (see: crontab -l)"
+  fi
+  echo "         They run other jobs besides Humbackup, or you chose to keep them, so the"
+  echo "         Humbackup lines have to come out by hand - otherwise every backup runs twice."
 fi
 
 echo
