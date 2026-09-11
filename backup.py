@@ -1044,39 +1044,47 @@ def run_notify_failure(args, config, logger):
 		logger.warning("Failure notification was not sent (e-mail disabled or send_on_error is off)")
 
 
+CONFIG_SEARCH_PATHS = (
+	"/etc/humbackup/config.json",
+	"/opt/humbackup/config.json",
+	"./config.json",
+)
+
+
 def find_default_config():
-	candidates = [
-		"/etc/humbackup/config.json",
-		"/opt/humbackup/config.json",
-		os.path.join(os.getcwd(), "config.json"),
-	]
-	for path in candidates:
-		if os.path.isfile(path):
-			return path
+	for path in CONFIG_SEARCH_PATHS:
+		candidate = os.path.abspath(path)
+		if os.path.isfile(candidate):
+			return candidate
 	return None
 
 
 def parse_args():
 	examples = """Examples:
-  backup.py --config /home/humbackup/config.json backup
-  backup.py --config /home/humbackup/config.json --section home backup
-  backup.py --config /home/humbackup/config.json --dry-run backup
-  backup.py --config /home/humbackup/config.json backup --force
-  backup.py --config /home/humbackup/config.json --section etc restore --destination /tmp/restore
-  backup.py --config /home/humbackup/config.json --section home restore --destination /tmp/restore --date 2024-12-01
-  backup.py --config /home/humbackup/config.json restore --destination /tmp/restore --source-section home --source-user serverb --source-password 's3cr3t'
-  backup.py --config /home/humbackup/config.json status
-  backup.py --config /home/humbackup/config.json cleanup
-  backup.py --config /home/humbackup/config.json notify-failure humbackup.service
-  backup.py --config /home/humbackup/config.json --section home cleanup
-"""
+  backup.py backup
+  backup.py --section home backup
+  backup.py --dry-run backup
+  backup.py backup --force
+  backup.py --section etc restore --destination /tmp/restore
+  backup.py --section home restore --destination /tmp/restore --date 2024-12-01
+  backup.py restore --destination /tmp/restore --source-section home --source-user serverb --source-password 's3cr3t'
+  backup.py status
+  backup.py cleanup
+  backup.py --section home cleanup
+  backup.py notify-failure humbackup.service
+
+These run as root and use the first config found in:
+  %s
+Pass --config to work on a file somewhere else:
+  backup.py --config /path/to/other.json status
+""" % "\n  ".join(CONFIG_SEARCH_PATHS)
 
 	parser = argparse.ArgumentParser(
 		description="Humbackup - duplicity wrapper",
 		formatter_class=argparse.RawTextHelpFormatter,
 		epilog=examples,
 	)
-	parser.add_argument("--config", help="Path to config.json")
+	parser.add_argument("--config", help="Path to config.json (default: the first path listed below)")
 	parser.add_argument("--version", action="version", version="Humbackup " + VERSION)
 	parser.add_argument("--section", help="Section name (used by backup/restore/status)")
 	parser.add_argument("--dry-run", action="store_true", help="Do not execute duplicity (backup only)")
@@ -1113,7 +1121,7 @@ def parse_args():
 
 	if not args.config:
 		parser.print_help()
-		print("\nMissing --config and no default config found in /etc/humbackup/config.json, /opt/humbackup/config.json, or ./config.json")
+		print("\nNo config found in " + ", ".join(CONFIG_SEARCH_PATHS) + "; pass --config to point at one.")
 		sys.exit(1)
 
 	return args
