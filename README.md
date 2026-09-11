@@ -13,7 +13,7 @@ If you omit `--config`, the script searches (in order): `/etc/humbackup/config.j
 ## Overview
 Humbackup is a Python wrapper around Duplicity. It reads a single `config.json` with one or more backup "sections" (directories or databases), decides what is due based on your schedule, and runs full or incremental backups accordingly. It also writes status metadata and can email warnings or errors.
 
-Current version: `3.0.0`.
+Current version: `4.0.0`.
 
 ## Installation
 `install.sh` supports Debian/Ubuntu via `apt-get` and optionally installs database client tools. It can install a systemd service/timer for nightly backups.
@@ -24,15 +24,59 @@ Current version: `3.0.0`.
 
 Note: `backup.py` sets `TMPDIR=/data/duplicity-cache`. Ensure this path exists and is writable for the backup user.
 
+## Upgrading an existing installation
+Run `sudo ./install.sh` and point it at the existing install directory. It detects what is already there and migrates it; there is no separate upgrade procedure.
+
+What it does:
+1. **Reads the installed version** from the existing `backup.py` before anything is overwritten.
+2. **Refuses to continue if a backup is running.** Swapping the script out from under a live run would leave a half-updated system and a status file describing work that never finished. Wait for it to finish and run the installer again.
+3. **Migrates `config.json` in place**, keeping every value you have set and filling in only what is missing. The original is saved alongside it as `config.json.bak-<timestamp>`. A 1.x `config-full.json` is adopted as `config.json` automatically.
+4. **Cleans up what older versions left behind**: obsolete lock files, 1.x's separate `restore.py` (now `backup.py restore`), and stray run logs in the install directory.
+5. **Updates the systemd units** without prompting when they already exist, and adds `humbackup-failure@.service`.
+6. **Warns if Humbackup also appears in cron.** 1.x was cron-driven; leaving those entries alongside the systemd timer runs every backup twice.
+
+The migration is additive and idempotent, so re-running the installer is safe and reports "already current".
+
+### Migrating from 1.x
+1.x configurations differ in one meaningful way: each section had a `backup_type` of `full` or `incremental`. That is replaced by `full_backup_interval` and `incremental_interval` per section, which default to `3mo` and `1d`. **Check those intervals after upgrading** - the old setting cannot be translated exactly, so the defaults are applied and you may want different ones.
+
+To preview a migration without changing anything:
+
+```
+./upgrade-config.py --in-place --config /opt/humbackup/config.json --dry-run
+```
+
+To convert a 1.x config into a separate new file instead of migrating in place:
+
+```
+./upgrade-config.py --input config-full.json --output config.json
+```
+
+### Unattended upgrades
+Every prompt can be preset in the environment, so a fleet can be upgraded without interaction:
+
+```
+PREFIX=/opt/humbackup INSTALL_PG=n INSTALL_MY=n INSTALL_SYSTEMD=Y sudo -E ./install.sh < /dev/null
+```
+
+### After upgrading
+- `backup.py --config <config> status` should print the existing history.
+- Review any line the migration marked `!`, especially if email notifications are still disabled.
+- Existing backup chains on the server are untouched; the schedule and retention behaviour are unchanged.
+
 ## Configuration
 The provided `config.json.example` documents the full schema. Key settings:
 - `backup_server_address`, `backup_server_user` are required.
 - `ssh_authentication_method` is `password` or `pre-shared keys`.
 - `ssh_identity_file` is required for pre-shared keys.
 - `ssh_password` is used for password auth (Duplicity reads it from `BACKEND_PASSWORD`/`FTP_PASSWORD`).
-- `lock_file` prevents concurrent runs. If the directory is not writable, the script exits.
+- `lock_file` prevents concurrent runs (default `/run/humbackup/humbackup.lock`). See [Run locking](#run-locking).
+- `lock_stuck_after` is how long a run may hold the lock before it is treated as hung (default `1d`).
 - `status_file` tracks last run timestamps and per-section state.
-- `log_file` controls where the main log is written. Adjust `lock_file`, `status_file`, and `log_file` if you are not running as root.
+- `log_file` controls where the main log is written. It defaults to `/var/log/humbackup/humbackup.log`; set it to `""` to disable file logging. Adjust `lock_file`, `status_file`, and `log_file` if you are not running as root.
+- `log_level` sets the threshold (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
+- `run_log_retention` is how many per-run log files to keep in `logs/` (default 30, `0` keeps all).
+- `config_version` is written by the migrator to record the schema the file was last upgraded to. You do not need to set it.
 - `duplicity_options` applies to backup and restore unless overridden by `restore_options` (string or list).
 - `ssh_auto_accept_host_key`, `ssh_known_hosts_file`, and `ssh_strict_host_key_checking` customize SSH host key handling.
 - `use_encryption` and `encryption_key_id` control GPG encryption.
@@ -85,8 +129,52 @@ Schedule settings in `config.json`:
 
 Intervals accept `d`, `w`, or `mo` suffixes (and plain numbers are days). Use `none`, `disabled`, or `off` to disable an interval. You can override intervals per section with `full_backup_interval`, `incremental_interval`, or `missed_backup_grace`.
 
+## Logging
+Log lines are written to the console (stderr), to the main `log_file`, and to a per-run file in `logs/`.
+
+- The main log rotates automatically at 10 MB, keeping 10 previous files. No logrotate config is needed.
+- Per-run files in `logs/` are pruned to the newest `run_log_retention` (default 30).
+- Log files are created mode `0640`, because log lines contain command lines and remote paths.
+- **Timestamps are UTC**, formatted as `2026-02-11T14:46:33Z`, matching the timestamps in the status file and the run-log file names.
+- Passwords are stripped from anything logged, including output produced by `mysqldump` and other child processes.
+- Severity reflects what a line says, not which stream it came from: duplicity writes ordinary progress messages to stderr, so `grep ERROR` returns real problems only.
+- `--progress` is passed to duplicity only when running on a terminal, to keep progress lines out of cron and systemd logs.
+
+Under systemd, the same output is in the journal: `journalctl -u humbackup`.
+
+## Run locking
+Only one backup run may be active at a time. The lock is an `flock()`, not a check for an existing file: the kernel releases an `flock` when the holding process dies **however** it dies, so the lock cannot go stale and silently block every later run.
+
+The lock file lives in `/run` by default, which is a tmpfs and is therefore cleared on every boot. Its contents (pid, host, start time, command) are diagnostic information for humans; the `flock` is what actually enforces exclusion. The file is never deleted, only emptied, because unlinking a lock file races with other processes locking the same path.
+
+A run that finds the lock already held distinguishes three cases:
+
+| Situation | Behaviour |
+| --- | --- |
+| Held by a live run, schedule still on time | Logs "already in progress", exits **0**. A long full backup overlapping the next nightly run is normal, not a failure. |
+| Held by a live run, but backups are now overdue or the lock is older than `lock_stuck_after` | Logs an error, **sends email**, exits **1**. |
+| Previous run was killed and left the lock behind | The lock is reclaimed automatically. The run proceeds and reports a warning that the previous run did not exit cleanly. |
+
+`SIGTERM`, `SIGINT`, and `SIGHUP` are handled so that the lock is released on shutdown and any running duplicity is stopped rather than orphaned. A bare pid left in the lock file by Humbackup 3.2 or earlier is still understood.
+
+## Failure notifications
+Every early abort - a configuration error, a missing duplicity, an unusable lock file, a run blocked by a stuck backup - sends an email rather than only writing to the log. This is deliberate: a check that exits straight out is invisible to anyone not already reading the log.
+
+`install.sh` also installs `humbackup-failure@.service` and wires it to the backup unit with `OnFailure=`. It emails `systemctl status` and the last 50 journal lines when the unit fails, which covers the cases the process cannot report itself: an OOM kill, a timeout, or a crash before logging starts. You can test it by hand:
+
+```
+./backup.py --config /path/to/config.json notify-failure humbackup.service
+```
+
+Note that these notifications still depend on the host being up and able to send mail. Detecting "the machine is gone" needs external monitoring that alarms on the *absence* of a successful run - the `last_run` timestamp in `status_file` is the value to watch.
+
+### Exit codes
+`backup` and `cleanup` exit `1` if any section failed, and `0` otherwise, so cron, systemd, and monitoring can detect a failed run. A run skipped because another run is legitimately still in progress exits `0`. A section that fails does not stop the other sections: the run continues, the status file is still written, and the failure is reported in the summary and the notification email.
+
+A backup counts as failed if duplicity exits non-zero **or** reports a non-zero `Errors` count in its Backup Statistics.
+
 ## Reporting
-Configure email in `config.json` under `email`. Humbackup can send on success, warning, and error conditions.
+Configure email in `config.json` under `email`. Humbackup can send on success, warning, and error conditions. The subject and body identify the host, and the body includes the tail of the failing command's output so the cause is visible without logging in to the server.
 
 ## Encryption
 Enable encryption by setting `use_encryption: true` and providing `encryption_key_id`. Generate a key with `gpg --gen-key` and keep an external copy of the private key.
