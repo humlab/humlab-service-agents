@@ -17,13 +17,63 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ "$PREFIX_ENV_SET" -eq 0 ]; then
-  read -r -p "Install location [${DEFAULT_PREFIX}]: " USER_PREFIX
+  read -r -p "Install location [${DEFAULT_PREFIX}]: " USER_PREFIX || USER_PREFIX=""
   if [ -n "${USER_PREFIX:-}" ]; then
     PREFIX="${USER_PREFIX}"
   fi
 fi
 
 echo "Installing ${APP_NAME} to ${PREFIX}"
+
+# --------------------------------------------------------------------------
+# Upgrade detection. This has to happen before any file is copied, because the
+# version of the installed system is read out of the backup.py we are about to
+# replace.
+# --------------------------------------------------------------------------
+INSTALLED_VERSION=""
+IS_UPGRADE=0
+if [ "${PREFIX}" != "${SCRIPT_DIR}" ] && [ -f "${PREFIX}/backup.py" ]; then
+  IS_UPGRADE=1
+  INSTALLED_VERSION="$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${PREFIX}/backup.py" | head -n1)"
+  if [ -z "${INSTALLED_VERSION}" ]; then
+    # 1.x before the VERSION constant was introduced.
+    INSTALLED_VERSION="1.x (pre-versioning)"
+  fi
+  echo "Detected an existing Humbackup ${INSTALLED_VERSION} in ${PREFIX}"
+elif [ -f "${PREFIX}/config.json" ] || [ -f "${PREFIX}/config-full.json" ]; then
+  IS_UPGRADE=1
+  echo "Detected an existing Humbackup configuration in ${PREFIX}"
+else
+  echo "No existing installation detected in ${PREFIX}; performing a fresh install."
+fi
+
+# Never upgrade underneath a running backup: it would swap the script out from
+# under a live run and leave the state file describing work that never finished.
+if [ "${IS_UPGRADE}" -eq 1 ]; then
+  RUNNING=""
+  if pgrep -x duplicity >/dev/null 2>&1; then
+    RUNNING="duplicity"
+  fi
+  if pgrep -f -- "${PREFIX}/backup.py" >/dev/null 2>&1; then
+    RUNNING="${RUNNING} backup.py"
+  fi
+  if [ -n "${RUNNING}" ]; then
+    echo
+    echo "ERROR: a backup appears to be running right now (${RUNNING# })."
+    echo "Wait for it to finish and run this installer again."
+    echo "  follow it with:  journalctl -u humbackup -f"
+    exit 1
+  fi
+fi
+
+# A second copy in another directory means two schedules over the same data.
+for OTHER_DIR in /opt/humbackup /home/humbackup /usr/local/humbackup; do
+  if [ "${OTHER_DIR}" != "${PREFIX}" ] && [ -f "${OTHER_DIR}/backup.py" ]; then
+    echo "NOTE: another Humbackup installation exists at ${OTHER_DIR}."
+    echo "      This installer only touches ${PREFIX}. Remove the other copy to avoid"
+    echo "      two schedules backing up the same data."
+  fi
+done
 
 if ! command -v apt-get >/dev/null 2>&1; then
   echo "This installer currently supports apt-get (Debian/Ubuntu)."
@@ -35,13 +85,20 @@ apt-get update -y
 BASE_PACKAGES=(python3 duplicity python3-ptyprocess python3-argh)
 OPTIONAL_PACKAGES=()
 
-read -r -p "Install PostgreSQL client tools? [y/N] " INSTALL_PG
+# Each prompt can be preset in the environment so an upgrade can run unattended
+# across a fleet. Without the guard, `read` hitting EOF under `set -e` would
+# abort the installer halfway through.
+if [ -z "${INSTALL_PG+x}" ]; then
+  read -r -p "Install PostgreSQL client tools? [y/N] " INSTALL_PG || INSTALL_PG=""
+fi
 case "${INSTALL_PG:-N}" in
   y|Y|yes|YES) OPTIONAL_PACKAGES+=(postgresql-client) ;;
   *) ;;
 esac
 
-read -r -p "Install MySQL client tools? [y/N] " INSTALL_MY
+if [ -z "${INSTALL_MY+x}" ]; then
+  read -r -p "Install MySQL client tools? [y/N] " INSTALL_MY || INSTALL_MY=""
+fi
 case "${INSTALL_MY:-N}" in
   y|Y|yes|YES) OPTIONAL_PACKAGES+=(mysql-client) ;;
   *) ;;
@@ -111,6 +168,12 @@ fi
 
 chmod +x "${PREFIX}/backup.py"
 
+# Humbackup 1.x kept its configuration in config-full.json.
+if [ ! -f "${PREFIX}/config.json" ] && [ -f "${PREFIX}/config-full.json" ]; then
+  echo "Found a 1.x config-full.json; adopting it as config.json"
+  cp "${PREFIX}/config-full.json" "${PREFIX}/config.json"
+fi
+
 if [ ! -f "${PREFIX}/config.json" ]; then
   if [ -f "${PREFIX}/config.json.example" ]; then
     cp "${PREFIX}/config.json.example" "${PREFIX}/config.json"
@@ -119,23 +182,81 @@ fi
 
 if [ -f "${PREFIX}/config.json" ]; then
   chmod 600 "${PREFIX}/config.json"
-  python3 - <<PY
-import json
-import os
-
-config_path = "${PREFIX}/config.json"
-with open(config_path, "r", encoding="utf-8") as f:
-    data = json.load(f)
-
-lock_path = os.path.join("${PREFIX}", "backup.lock")
-data["lock_file"] = lock_path
-
-with open(config_path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2, sort_keys=True)
-PY
+  echo
+  echo "Migrating configuration to the current schema"
+  echo "-------------------------------------------------------------"
+  python3 "${PREFIX}/upgrade-config.py" --in-place --config "${PREFIX}/config.json" --prefix "${PREFIX}"
+  echo "-------------------------------------------------------------"
+  echo
 fi
 
-read -r -p "Install systemd service/timer for nightly backups? [Y/n] " INSTALL_SYSTEMD
+# --------------------------------------------------------------------------
+# Clean up what older versions left behind.
+# --------------------------------------------------------------------------
+if [ "${IS_UPGRADE}" -eq 1 ]; then
+  echo "Tidying up artefacts from the previous version"
+
+  CURRENT_LOCK=""
+  if [ -f "${PREFIX}/config.json" ]; then
+    CURRENT_LOCK="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("lock_file",""))' "${PREFIX}/config.json" 2>/dev/null || true)"
+  fi
+  # The lock is an flock() in /run now, so a file left at an old path is inert -
+  # but leaving it lying around invites somebody to misread it as a live lock.
+  for OLD_LOCK in /var/backup.lock /tmp/backup.lock "${PREFIX}/backup.lock"; do
+    if [ -f "${OLD_LOCK}" ] && [ "${OLD_LOCK}" != "${CURRENT_LOCK}" ]; then
+      echo "  removing obsolete lock file ${OLD_LOCK}"
+      rm -f "${OLD_LOCK}"
+    fi
+  done
+
+  # 1.x shipped a separate restore script; it is now "backup.py restore".
+  if [ -f "${PREFIX}/restore.py" ]; then
+    mv "${PREFIX}/restore.py" "${PREFIX}/restore.py.obsolete"
+    echo "  restore.py is from 1.x and is superseded by 'backup.py restore'"
+    echo "  renamed it to restore.py.obsolete"
+  fi
+
+  # Older versions dropped run logs straight into the install directory.
+  mkdir -p "${PREFIX}/logs"
+  for STRAY_LOG in "${PREFIX}"/humbackup-*.log; do
+    if [ -f "${STRAY_LOG}" ]; then
+      mv "${STRAY_LOG}" "${PREFIX}/logs/" 2>/dev/null || true
+      echo "  moved $(basename "${STRAY_LOG}") into logs/"
+    fi
+  done
+fi
+
+# 1.x was driven by cron. Leaving those entries in place alongside the systemd
+# timer runs every backup twice.
+CRON_MATCHES=""
+for CRON_FILE in /etc/crontab /etc/cron.d/* /etc/cron.hourly/* /etc/cron.daily/*; do
+  [ -f "${CRON_FILE}" ] || continue
+  if grep -qsE "humbackup|backup\.py" "${CRON_FILE}"; then
+    CRON_MATCHES="${CRON_MATCHES} ${CRON_FILE}"
+  fi
+done
+if crontab -l 2>/dev/null | grep -qsE "humbackup|backup\.py"; then
+  CRON_MATCHES="${CRON_MATCHES} (root crontab)"
+fi
+
+LOG_DIR="/var/log/humbackup"
+echo "Creating log directory ${LOG_DIR}"
+mkdir -p "${LOG_DIR}"
+chmod 750 "${LOG_DIR}"
+
+EXISTING_UNITS=0
+if [ -f /etc/systemd/system/humbackup.service ] || [ -f /etc/systemd/system/humbackup.timer ]; then
+  EXISTING_UNITS=1
+fi
+
+if [ "${EXISTING_UNITS}" -eq 1 ]; then
+  echo "Existing systemd units detected; updating them to the current version."
+  INSTALL_SYSTEMD="Y"
+else
+  if [ -z "${INSTALL_SYSTEMD+x}" ]; then
+    read -r -p "Install systemd service/timer for nightly backups? [Y/n] " INSTALL_SYSTEMD || INSTALL_SYSTEMD="Y"
+  fi
+fi
 case "${INSTALL_SYSTEMD:-Y}" in
   n|N|no|NO)
     echo "Skipping systemd setup."
@@ -146,14 +267,26 @@ case "${INSTALL_SYSTEMD:-Y}" in
     else
       SERVICE_PATH="/etc/systemd/system/humbackup.service"
       TIMER_PATH="/etc/systemd/system/humbackup.timer"
-      echo "Writing systemd units to ${SERVICE_PATH} and ${TIMER_PATH}"
+      FAILURE_PATH="/etc/systemd/system/humbackup-failure@.service"
+      echo "Writing systemd units to ${SERVICE_PATH}, ${TIMER_PATH} and ${FAILURE_PATH}"
       cat > "${SERVICE_PATH}" <<EOF
 [Unit]
 Description=Humbackup backup job
+OnFailure=humbackup-failure@%n.service
 
 [Service]
 Type=oneshot
+SyslogIdentifier=humbackup
 ExecStart=${PREFIX}/backup.py --config ${PREFIX}/config.json backup
+EOF
+      cat > "${FAILURE_PATH}" <<EOF
+[Unit]
+Description=Humbackup failure notification for %i
+
+[Service]
+Type=oneshot
+SyslogIdentifier=humbackup-failure
+ExecStart=${PREFIX}/backup.py --config ${PREFIX}/config.json notify-failure %i
 EOF
       cat > "${TIMER_PATH}" <<EOF
 [Unit]
@@ -175,5 +308,30 @@ EOF
     ;;
 esac
 
-echo "Installation complete."
-echo "Please edit ${PREFIX}/config.json and fill out your settings before running backups."
+NEW_VERSION="$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${PREFIX}/backup.py" | head -n1)"
+printf '%s\n' "${NEW_VERSION}" > "${PREFIX}/.humbackup-version"
+
+echo
+if [ "${IS_UPGRADE}" -eq 1 ]; then
+  echo "Upgrade complete: ${INSTALLED_VERSION:-previous version} -> ${NEW_VERSION}"
+  echo "  - your configuration was migrated; the original is saved next to it as config.json.bak-*"
+  echo "  - re-read any line above marked '!'"
+else
+  echo "Installation complete (version ${NEW_VERSION})."
+  echo "Please edit ${PREFIX}/config.json and fill out your settings before running backups."
+fi
+
+if [ -n "${CRON_MATCHES}" ]; then
+  echo
+  echo "WARNING: Humbackup also appears in cron:"
+  for CRON_HIT in ${CRON_MATCHES}; do
+    echo "           ${CRON_HIT}"
+  done
+  echo "         Humbackup 3.x is scheduled by the systemd timer. Leaving these in place"
+  echo "         will run every backup twice. Remove them unless you schedule with cron"
+  echo "         on purpose - in which case update them to the fixed wrappers shipped here."
+fi
+
+echo
+echo "Check the result with:"
+echo "  ${PREFIX}/backup.py --config ${PREFIX}/config.json status"
