@@ -19,6 +19,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from subprocess import run, Popen, PIPE
 import threading
+from urllib.parse import urlparse
 
 from util import (
 	BackupLock,
@@ -509,6 +510,14 @@ def check_duplicity(logger, config=None, hostname=None):
 			 "It was not started by this backup run, so it may be a manual run or a leftover process."])
 
 
+def backup_target(user, address, section_name):
+	"""The duplicity URL for one section.
+
+	Shared so that a check probes exactly the destination a backup writes to.
+	"""
+	return "sftp://" + str(user) + "@" + str(address) + "/" + str(section_name)
+
+
 def find_section(config, name):
 	for section in config.get("sections", []):
 		if section.get("name") == name:
@@ -613,7 +622,7 @@ def run_backup(args, config, logger):
 			return
 
 		logger.info("SECTION: %s", section_name)
-		target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + section_name
+		target = backup_target(backup_server_user, backup_server_address, section_name)
 
 		section_type = section.get("type")
 		if section_type == "directory":
@@ -862,7 +871,7 @@ def run_restore(args, config, logger):
 
 	os.makedirs(destination, exist_ok=True)
 
-	target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + source_section_name
+	target = backup_target(backup_server_user, backup_server_address, source_section_name)
 
 	duplicity_options = build_common_options(config, for_backup=False)
 	if args.date:
@@ -947,6 +956,10 @@ class ConfigReport(object):
 
 	def warn(self, where, message):
 		self.findings.append(("WARNING", where, message))
+
+	def ok(self, where, message):
+		"""A result worth printing that is not a problem; never counted."""
+		self.findings.append(("OK", where, message))
 
 	def count(self, level):
 		return len([f for f in self.findings if f[0] == level])
@@ -1138,8 +1151,204 @@ def check_config(config):
 	return report
 
 
+# ---------------------------------------------------------------------------
+# Online checks
+#
+# These mirror duplicity's paramiko backend rather than inventing a second way
+# to reach the server: same URL, same ssh_config lookup, same known_hosts
+# files, same connect arguments. A check that connects differently from the
+# backup is worse than no check at all.
+# ---------------------------------------------------------------------------
+
+ONLINE_TIMEOUT = 15
+WRITE_PROBE_PREFIX = ".humbackup-write-test-"
+
+
+def remote_dir_for(target):
+	"""The remote directory duplicity derives from a backup URL.
+
+	Its paramiko backend strips exactly one leading slash, so
+	sftp://user@host/home means "home" relative to the login directory, not
+	/home. Getting this wrong would check the wrong directory entirely.
+	"""
+	return re.sub(r"^/", "", urlparse(target).path, 1) or "."
+
+
+def ssh_host_config(paramiko, hostname):
+	"""Apply /etc/ssh/ssh_config and ~/.ssh/config, as duplicity does."""
+	resolved = {}
+	for path in ("/etc/ssh/ssh_config", os.path.expanduser("~/.ssh/config")):
+		if not os.path.isfile(path):
+			continue
+		try:
+			ssh_config = paramiko.SSHConfig()
+			with open(path) as handle:
+				ssh_config.parse(handle)
+			resolved.update(ssh_config.lookup(hostname))
+		except Exception:
+			continue
+	return resolved
+
+
+def check_remote_section(report, sftp, name, remote_dir):
+	where = "sections (" + name + ")"
+
+	# duplicity walks the path one component at a time and creates whatever is
+	# missing, so find the deepest part that already exists and probe there.
+	existing = "/" if remote_dir.startswith("/") else "."
+	missing = None
+	for component in remote_dir.split("/"):
+		if not component:
+			continue
+		candidate = component if existing == "." else existing.rstrip("/") + "/" + component
+		try:
+			sftp.stat(candidate)
+		except IOError:
+			missing = component
+			break
+		existing = candidate
+
+	try:
+		resolved = sftp.normalize(existing)
+	except Exception:
+		resolved = existing
+
+	probe_name = WRITE_PROBE_PREFIX + str(os.getpid())
+	probe = probe_name if existing == "." else existing.rstrip("/") + "/" + probe_name
+	try:
+		handle = sftp.open(probe, "w")
+		try:
+			handle.write("humbackup write test\n")
+		finally:
+			handle.close()
+	except Exception as exc:
+		report.error(where, resolved + " is not writable: " + str(exc))
+		return
+	try:
+		sftp.remove(probe)
+	except Exception as exc:
+		report.warn(where, "wrote a test file to " + resolved + " but could not remove it (" + str(exc) + "); delete " + probe_name + " by hand")
+		return
+
+	if missing:
+		report.ok(where, resolved + " is writable; duplicity creates " + missing + "/ on the first backup")
+	else:
+		report.ok(where, resolved + " exists and is writable")
+
+
+def check_online(report, config, section_names):
+	try:
+		import paramiko
+	except ImportError:
+		report.warn("--online", "python3-paramiko is not installed, so nothing could be tested; "
+			"duplicity depends on it, so this usually means duplicity is missing too")
+		return
+
+	address = config.get("backup_server_address")
+	user = config.get("backup_server_user")
+	try:
+		parsed = urlparse(backup_target(user, address, "probe"))
+		host, url_port, username = parsed.hostname, parsed.port, parsed.username
+	except ValueError as exc:
+		report.error("backup_server_address", "%r cannot be used in an sftp URL: %s" % (address, exc))
+		return
+	if not host:
+		report.error("backup_server_address", "%r has no host in it" % (address,))
+		return
+
+	host_config = ssh_host_config(paramiko, host)
+	hostname = host_config.get("hostname", host)
+	try:
+		port = int(url_port or host_config.get("port", 22))
+	except (TypeError, ValueError):
+		port = 22
+	destination = hostname + ":" + str(port)
+
+	client = paramiko.SSHClient()
+	known_hosts_files = ["/etc/ssh/ssh_known_hosts", os.path.expanduser("~/.ssh/known_hosts")]
+	if config.get("ssh_known_hosts_file"):
+		known_hosts_files.append(config.get("ssh_known_hosts_file"))
+	for known_hosts in known_hosts_files:
+		if not os.path.isfile(known_hosts):
+			continue
+		try:
+			# load_system_host_keys, never load_host_keys: a check must not be
+			# able to write to the caller's known_hosts.
+			client.load_system_host_keys(known_hosts)
+		except Exception as exc:
+			report.error("known_hosts", "could not load " + known_hosts + ": " + str(exc))
+
+	auto_accept = config.get("ssh_auto_accept_host_key") is True
+	client.set_missing_host_key_policy(paramiko.AutoAddPolicy() if auto_accept else paramiko.RejectPolicy())
+
+	try:
+		client.connect(
+			hostname=hostname,
+			port=port,
+			username=username,
+			password=config.get("ssh_password") or None,
+			key_filename=config.get("ssh_identity_file") or None,
+			allow_agent=True,
+			look_for_keys=True,
+			timeout=ONLINE_TIMEOUT,
+			banner_timeout=ONLINE_TIMEOUT,
+			auth_timeout=ONLINE_TIMEOUT,
+		)
+	except paramiko.BadHostKeyException:
+		report.error("known_hosts", hostname + " offered a host key that does not match the one on record")
+		return
+	except paramiko.AuthenticationException:
+		report.error("ssh authentication", destination + " rejected " + str(username)
+			+ "; check backup_server_user and the " + str(config.get("ssh_authentication_method")) + " credentials")
+		return
+	except paramiko.SSHException as exc:
+		if "not found in known_hosts" in str(exc):
+			report.error("known_hosts", hostname + " is not in known_hosts. duplicity asks yes/no on the terminal "
+				"for an unknown host key, and the systemd timer has no terminal to answer it. Add it with: "
+				"ssh-keyscan -p " + str(port) + " " + hostname + " >> ~/.ssh/known_hosts")
+		else:
+			report.error("ssh connection", destination + ": " + str(exc))
+		return
+	except Exception as exc:
+		report.error("ssh connection", "cannot reach " + destination + ": " + str(exc))
+		return
+
+	try:
+		try:
+			sftp = client.open_sftp()
+		except Exception as exc:
+			report.error("sftp", "SSH works but the SFTP subsystem did not start: " + str(exc)
+				+ "; duplicity needs sftp, not just a shell")
+			return
+
+		try:
+			login_dir = sftp.normalize(".")
+		except Exception:
+			login_dir = "?"
+		report.ok("ssh", "connected to " + destination + " as " + str(username) + ", login directory " + login_dir)
+		if auto_accept:
+			report.warn("ssh_auto_accept_host_key", "is true, so the host key was accepted without checking it "
+				"against known_hosts; this check cannot tell a new server from an impostor")
+
+		for name in section_names:
+			check_remote_section(report, sftp, name, remote_dir_for(backup_target(user, address, name)))
+		sftp.close()
+	finally:
+		client.close()
+
+
 def run_check(args, config, logger):
 	report = check_config(config)
+
+	if args.online:
+		if config.get("backup_server_address") and config.get("backup_server_user"):
+			names = [section.get("name") for section in (config.get("sections") or [])
+				if isinstance(section, dict) and section.get("name")]
+			if args.section:
+				names = [name for name in names if name == args.section]
+			check_online(report, config, names)
+		else:
+			report.warn("--online", "skipped; there is no destination to connect to")
 
 	print("Checking " + str(args.config))
 	print("")
@@ -1148,14 +1357,16 @@ def run_check(args, config, logger):
 
 	errors = report.count("ERROR")
 	warnings = report.count("WARNING")
-	if not report.findings:
-		print("No problems found.")
-	else:
+	if errors or warnings:
 		print("")
 		print("%d error(s), %d warning(s)" % (errors, warnings))
+	else:
+		print("No problems found.")
 	print("")
-	print("This checks the file and the local machine only; it does not connect to "
-		+ str(config.get("backup_server_address") or "the backup server") + ".")
+	if not args.online:
+		print("This checks the file and the local machine only. Add --online to connect to "
+			+ str(config.get("backup_server_address") or "the backup server")
+			+ " and test that the destination is writable.")
 	if os.geteuid() != 0:
 		# Backups run as root, so a path this user cannot write may well be fine.
 		print("Not running as root, so the log_file/lock_file/status_file results "
@@ -1207,7 +1418,7 @@ def run_cleanup(args, config, logger):
 			continue
 		
 		logger.info("Cleaning up section: %s", section_name)
-		target = "sftp://" + backup_server_user + "@" + backup_server_address + "/" + section_name
+		target = backup_target(backup_server_user, backup_server_address, section_name)
 		
 		success = True
 		
@@ -1319,6 +1530,7 @@ def parse_args():
   backup.py restore --destination /tmp/restore --source-section home --source-user serverb --source-password 's3cr3t'
   backup.py status
   backup.py check
+  backup.py check --online
   backup.py cleanup
   backup.py --section home cleanup
   backup.py notify-failure humbackup.service
@@ -1356,6 +1568,7 @@ Pass --config to work on a file somewhere else:
 	status_parser.set_defaults()
 
 	check_parser = subparsers.add_parser("check", aliases=["validate"], help="Check config.json for problems without running anything")
+	check_parser.add_argument("--online", action="store_true", help="Also connect to the backup server and check that the destination is writable")
 	check_parser.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors")
 
 	cleanup_parser = subparsers.add_parser("cleanup", help="Remove old backups according to retention policies")

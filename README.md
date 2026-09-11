@@ -60,7 +60,7 @@ PREFIX=/opt/humbackup INSTALL_PG=n INSTALL_MY=n INSTALL_SYSTEMD=Y DISABLE_CRON=Y
 ```
 
 ### After upgrading
-- `sudo backup.py --config <config> check` should report no errors; it validates the migrated file without running anything.
+- `sudo backup.py --config <config> check` should report no errors; it validates the migrated file without running anything. Add `--online` to confirm the backup server is still reachable and writable.
 - `sudo backup.py --config <config> status` should print the existing history.
 - Review any line the migration marked `!`, especially if email notifications are still disabled.
 - Existing backup chains on the server are untouched; the schedule and retention behaviour are unchanged.
@@ -122,12 +122,25 @@ Show status:
 Check the configuration without running anything:
 `./backup.py --config /path/to/config.json check`
 
+Check the configuration and the connection to the backup server:
+`./backup.py --config /path/to/config.json check --online`
+
 ## Checking the configuration
 `backup.py check` (or `validate`) reads `config.json`, reports everything wrong with it at once, and runs nothing. Worth doing after an upgrade or any hand edit, since most of what it catches would otherwise surface as a failed backup at 02:00.
 
 It checks that the destination and SSH authentication are complete and consistent, that `ssh_identity_file` exists and is not readable by other users, that `encryption_key_id` is in the keyring when `use_encryption` is on, that every interval and retention value parses the way `backup.py` will parse it, that `log_file`, `lock_file` and `status_file` can actually be written, that email is complete and will actually send, and per section: a unique name, a valid type, a directory that exists, and for databases a supported `db_type` with its client tools installed and a `port` of the type the dump command expects.
 
-It is offline: it never connects to the backup server. Run it as root, or the path checks describe your own access rather than the backup job's - it says so when you do.
+Run it as root, or the path checks describe your own access rather than the backup job's - it says so when you do.
+
+`--online` additionally connects to the backup server and proves the destination works:
+
+```
+sudo ./backup.py --config /path/to/config.json check --online
+```
+
+It reaches the server exactly the way duplicity does - same URL, same `ssh_config` lookup, same `known_hosts` files, same connect arguments - because a check that connects differently from the backup is worse than no check at all. It reports whether the host key is trusted, whether authentication succeeds, whether the SFTP subsystem starts, and, per section, whether the remote directory is writable, by writing a small probe file and removing it again. A section directory that does not exist yet is fine and is reported as such: duplicity creates it on the first backup. `--section` limits the probe to one section.
+
+An unknown host key is an error rather than a prompt: duplicity asks yes/no on the terminal for one, and the systemd timer has no terminal to answer it, so an unseeded `known_hosts` means backups hang the first time they run.
 
 Exits `1` if there are errors, `0` if there are only warnings; `--strict` makes warnings fatal too.
 
