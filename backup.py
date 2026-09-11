@@ -8,22 +8,254 @@
 import argparse
 import calendar
 import os
+import re
 import shlex
+import signal
+import socket
 import sys
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from subprocess import run, Popen, PIPE
 import threading
 
-from util import add_file_handler, importConfig, read_state, send_email, setup_logger, write_state
+from util import (
+	BackupLock,
+	DEFAULT_LOCK_FILE,
+	LockHeld,
+	LockUnavailable,
+	add_file_handler,
+	importConfig,
+	read_state,
+	send_email,
+	setup_logger,
+	write_state,
+)
 
-VERSION = "3.1.1"
+VERSION = "4.0.0"
 TESTMODE = False
 
 os.environ['TMPDIR'] = "/data/duplicity-cache"
 
+# Only the tail of a command's output is kept in memory. It is used for error
+# reporting, not as a second copy of the log.
+MAX_CAPTURED_LINES = 200
+
+# How many per-run log files to keep in the logs/ directory.
+DEFAULT_RUN_LOG_RETENTION = 30
+
+# Command lines are logged, so strip anything secret out of them first.
+_REDACT_PATTERNS = [
+	(re.compile(r"(?<![\w-])(-p)(?!\s)\S+"), r"\1***"),
+	(re.compile(r"(--password[= ])\S+"), r"\1***"),
+	(re.compile(r"\b((?:PGPASSWORD|MYSQL_PWD|BACKEND_PASSWORD|FTP_PASSWORD)=)\S+"), r"\1***"),
+	(re.compile(r"(://[^:/@\s]+:)[^@\s]+(@)"), r"\1***\2"),
+]
+
+# Duplicity reports real problems on both stdout and stderr, so classify a line
+# by what it says rather than by which pipe it arrived on.
+_ERROR_MARKER = re.compile(r"^\s*(ERROR|FATAL|CRITICAL)\b|^\s*Giving up\b|Traceback \(most recent call last\)", re.IGNORECASE)
+_WARNING_MARKER = re.compile(r"^\s*(WARNING|WARN)\b", re.IGNORECASE)
+
+# The "Errors" line of duplicity's Backup Statistics block. Duplicity can exit 0
+# while reporting a non-zero count here.
+_STATS_ERRORS = re.compile(r"^\s*Errors\s+(\d+)\s*$", re.MULTILINE)
+
+
+# Literal secret values taken from the config. Pattern matching alone cannot
+# catch a password echoed back by a child process, but an exact match can.
+_KNOWN_SECRETS = []
+
+
+def register_secrets(config, *extra):
+	candidates = [config.get("ssh_password"), (config.get("email") or {}).get("smtp_password")]
+	for section in config.get("sections", []) or []:
+		candidates.append(section.get("password"))
+	candidates.extend(extra)
+	for value in candidates:
+		# Very short values are skipped: they are more likely to be a blank or a
+		# common word than a password, and masking them would mangle the log.
+		if isinstance(value, str) and len(value) >= 4 and value not in _KNOWN_SECRETS:
+			_KNOWN_SECRETS.append(value)
+	# Longest first, so a secret containing another is masked as a whole.
+	_KNOWN_SECRETS.sort(key=len, reverse=True)
+
+
+def redact_secrets(text):
+	"""Strip known secret values. Safe to apply to arbitrary child-process output."""
+	if not text:
+		return text
+	for secret in _KNOWN_SECRETS:
+		if secret in text:
+			text = text.replace(secret, "***")
+	return text
+
+
+def redact(text):
+	"""Full redaction for command lines: known secrets plus common password flags."""
+	if not text:
+		return text
+	text = redact_secrets(text)
+	for pattern, replacement in _REDACT_PATTERNS:
+		text = pattern.sub(replacement, text)
+	return text
+
+
+def log_fn_for_line(line, logger, default_fn):
+	if _ERROR_MARKER.search(line):
+		return logger.error
+	if _WARNING_MARKER.search(line):
+		return logger.warning
+	return default_fn
+
+
+def parse_duplicity_errors(output):
+	if not output:
+		return 0
+	counts = [int(value) for value in _STATS_ERRORS.findall(output)]
+	if not counts:
+		return 0
+	return max(counts)
+
+
+def last_lines(text, count=20):
+	if not text:
+		return ""
+	lines = [line for line in text.splitlines() if line.strip()]
+	return "\n".join(lines[-count:])
+
+
+def stdout_is_tty():
+	try:
+		return sys.stdout.isatty()
+	except Exception:
+		return False
+
+
+def prune_run_logs(logs_dir, keep, logger):
+	"""Keep only the newest `keep` per-run log files. A falsy `keep` disables pruning."""
+	if not keep:
+		return
+	try:
+		entries = [os.path.join(logs_dir, name) for name in os.listdir(logs_dir)
+			if name.startswith("humbackup-") and name.endswith(".log")]
+	except OSError:
+		return
+	if len(entries) <= keep:
+		return
+	# Names carry a zero-padded UTC timestamp, so sorting by name sorts by age.
+	entries.sort()
+	for old_log in entries[:len(entries) - keep]:
+		try:
+			os.remove(old_log)
+		except OSError as exc:
+			logger.warning("Unable to remove old run log %s: %s", old_log, exc)
+
+
+# The command currently running, so a signal handler can stop it instead of
+# leaving an orphaned duplicity behind.
+_CURRENT_CHILD = None
+
 
 def utc_now():
 	return datetime.now(timezone.utc)
+
+
+def format_duration(seconds):
+	if seconds is None:
+		return "an unknown time"
+	seconds = int(seconds)
+	days, rest = divmod(seconds, 86400)
+	hours, rest = divmod(rest, 3600)
+	minutes = rest // 60
+	parts = []
+	if days:
+		parts.append("%dd" % days)
+	if hours:
+		parts.append("%dh" % hours)
+	if minutes or not parts:
+		parts.append("%dm" % minutes)
+	return " ".join(parts)
+
+
+def describe_holder(holder, age_seconds):
+	if not holder:
+		return "no information about the holding process is available"
+	parts = []
+	if holder.get("pid"):
+		parts.append("pid " + str(holder.get("pid")))
+	if holder.get("hostname"):
+		parts.append("on " + str(holder.get("hostname")))
+	if holder.get("started"):
+		parts.append("started " + str(holder.get("started")))
+	if age_seconds is not None:
+		parts.append("held for " + format_duration(age_seconds))
+	if holder.get("command"):
+		parts.append("command: " + redact(str(holder.get("command"))))
+	return ", ".join(parts)
+
+
+def notify(config, logger, status, hostname, subject_detail, body_lines, when=None):
+	"""Send a notification e-mail, honouring the send_on_* settings."""
+	email_config = config.get("email") if config else None
+	if not email_config:
+		return False
+	gates = {
+		"ERROR": ("send_on_error", True),
+		"WARNING": ("send_on_warning", True),
+		"OK": ("send_on_success", False),
+	}
+	key, default = gates.get(status, ("send_on_error", True))
+	if not email_config.get(key, default):
+		return False
+	when = when or utc_now()
+	subject = "Humbackup " + status + " on " + hostname + " - " + when.strftime("%Y-%m-%d")
+	if subject_detail:
+		subject = subject + " - " + subject_detail
+	lines = ["Host: " + hostname, "Time: " + str(to_iso(when))]
+	lines.extend(body_lines)
+	return send_email(email_config, subject, "\n".join(lines), logger=logger)
+
+
+def abort(config, logger, hostname, subject_detail, lines, exit_code=1):
+	"""Log a fatal condition, send an e-mail about it, and exit.
+
+	Every early exit goes through here. Exiting straight out of a check means the
+	failure is only ever visible to somebody already reading the log, which is
+	exactly how a stale lock could block backups unnoticed.
+	"""
+	for line in lines:
+		logger.error("%s", line)
+	notify(config, logger, "ERROR", hostname, subject_detail, lines)
+	sys.exit(exit_code)
+
+
+def install_signal_handlers(logger):
+	"""Turn SIGTERM/SIGINT into SystemExit so finally blocks still run.
+
+	Without this the interpreter dies immediately on SIGTERM and the run lock is
+	never released - which is what a reboot or `systemctl stop` during a backup
+	used to leave behind.
+	"""
+	def handler(signum, frame):
+		name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
+		logger.error("Received %s, shutting down", name)
+		process = _CURRENT_CHILD
+		if process is not None and process.poll() is None:
+			logger.warning("Terminating running command (pid %s) and its process group", process.pid)
+			try:
+				os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+			except OSError:
+				try:
+					process.terminate()
+				except OSError:
+					pass
+		raise SystemExit(128 + signum)
+
+	for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+		try:
+			signal.signal(sig, handler)
+		except (OSError, ValueError):
+			pass
 
 
 def to_iso(dt):
@@ -128,29 +360,50 @@ def run_cmd(cmd, logger, env=None, shell=False):
 		log_cmd = " ".join(cmd)
 	else:
 		log_cmd = cmd
-	logger.info("Command: %s", log_cmd)
+	logger.info("Command: %s", redact(log_cmd))
 	if TESTMODE:
 		return 0, "", ""
 
-	process = Popen(cmd, stdout=PIPE, stderr=PIPE, text=True, env=env, shell=shell)
+	global _CURRENT_CHILD
+	# start_new_session puts the child in its own process group, so a signal can
+	# take down duplicity together with everything it spawned (ssh, gpg, and the
+	# shell pipelines used for database dumps) instead of just the direct child.
+	process = Popen(cmd, stdout=PIPE, stderr=PIPE, text=True, env=env, shell=shell, start_new_session=True)
+	_CURRENT_CHILD = process
 
-	stdout_lines = []
-	stderr_lines = []
+	# Only the tail is retained; it feeds the failure e-mail, not the log.
+	stdout_lines = deque(maxlen=MAX_CAPTURED_LINES)
+	stderr_lines = deque(maxlen=MAX_CAPTURED_LINES)
 
-	def _read_stream(stream, log_fn, sink):
+	def _read_stream(stream, default_fn, sink):
 		for line in iter(stream.readline, ""):
 			line = line.rstrip("\n")
-			if line:
-				log_fn(line)
+			if not line:
+				continue
+			# A child process can echo a credential; strip known secrets before the
+			# line reaches the log or the failure e-mail. Only exact values are
+			# matched here, so ordinary output is never mangled.
+			line = redact_secrets(line)
+			log_fn_for_line(line, logger, default_fn)(line)
 			sink.append(line)
 		stream.close()
 
-	stdout_thread = threading.Thread(target=_read_stream, args=(process.stdout, logger.info, stdout_lines))
-	stderr_thread = threading.Thread(target=_read_stream, args=(process.stderr, logger.warning, stderr_lines))
+	# Both streams default to INFO: duplicity writes ordinary progress messages
+	# to stderr, so the stream says nothing about severity. Lines that really are
+	# warnings or errors are promoted by log_fn_for_line.
+	# Daemon threads: a grandchild that inherited the pipes can keep them open
+	# after the child is gone, and a non-daemon reader would then block exit
+	# until that grandchild died - holding up shutdown long after the lock was
+	# released.
+	stdout_thread = threading.Thread(target=_read_stream, args=(process.stdout, logger.info, stdout_lines), daemon=True)
+	stderr_thread = threading.Thread(target=_read_stream, args=(process.stderr, logger.info, stderr_lines), daemon=True)
 	stdout_thread.start()
 	stderr_thread.start()
 
-	return_code = process.wait()
+	try:
+		return_code = process.wait()
+	finally:
+		_CURRENT_CHILD = None
 	stdout_thread.join()
 	stderr_thread.join()
 
@@ -199,7 +452,9 @@ def build_common_options(config, for_backup):
 
 	has_progress = "--progress" in extra_list
 	has_verbosity = "--verbosity" in extra_list
-	if not has_progress:
+	# --progress is built for an interactive terminal; under cron or systemd it
+	# only fills the log with progress lines.
+	if not has_progress and stdout_is_tty():
 		options.append("--progress")
 	if not has_verbosity:
 		options += ["--verbosity", "notice"]
@@ -221,25 +476,34 @@ def build_env(config):
 	return env
 
 
-def validate_config(config, logger):
+def validate_config(config, logger, hostname=None):
 	if not config.get("backup_server_address") or not config.get("backup_server_user"):
-		logger.error("Missing backup_server_address or backup_server_user in config")
-		sys.exit(1)
+		abort(config, logger, hostname or socket.gethostname(), "configuration error",
+			["Missing backup_server_address or backup_server_user in config"])
 
 
-def check_duplicity(logger):
-	result = run(["duplicity", "-V"], capture_output=True, text=True)
+def check_duplicity(logger, config=None, hostname=None):
+	hostname = hostname or socket.gethostname()
+	try:
+		result = run(["duplicity", "-V"], capture_output=True, text=True)
+	except OSError as exc:
+		abort(config, logger, hostname, "duplicity unavailable",
+			["Duplicity isn't available, aborting! (" + str(exc) + ")"])
 	if result.returncode != 0 or "duplicity" not in result.stdout:
-		logger.error("Duplicity isn't available, aborting!")
-		sys.exit(1)
+		abort(config, logger, hostname, "duplicity unavailable",
+			["Duplicity isn't available, aborting!"])
+	logger.info("Using %s", result.stdout.strip())
 
 	try:
 		duplicity_process = run(["pgrep", "-x", "duplicity"], capture_output=True, text=True).stdout.strip()
-		if duplicity_process:
-			logger.error("ABORTING: Another instance of duplicity is already running (PID: %s)", duplicity_process)
-			sys.exit(1)
-	except Exception:
-		pass
+	except OSError as exc:
+		logger.warning("Unable to check for a running duplicity process: %s", exc)
+		duplicity_process = ""
+	if duplicity_process:
+		# We already hold the run lock, so this duplicity was not started by us.
+		abort(config, logger, hostname, "duplicity already running",
+			["ABORTING: another instance of duplicity is already running (PID: " + duplicity_process + ")",
+			 "It was not started by this backup run, so it may be a manual run or a leftover process."])
 
 
 def find_section(config, name):
@@ -255,22 +519,11 @@ def run_backup(args, config, logger):
 	if args.dry_run:
 		TESTMODE = True
 
-	validate_config(config, logger)
-	check_duplicity(logger)
-
-	lockfile = config.get("lock_file")
-	if lockfile and os.path.isfile(lockfile):
-		logger.error("ABORTING: Backup locked out because lockfile exists.")
-		sys.exit(1)
-	if lockfile:
-		lock_dir = os.path.dirname(lockfile) or "."
-		if not os.access(lock_dir, os.W_OK) and os.geteuid() != 0:
-			logger.error("Lockfile directory is not writable: %s", lock_dir)
-			logger.error("Run as root or change lock_file to a writable path in config.json.")
-			sys.exit(1)
+	hostname = socket.gethostname()
+	validate_config(config, logger, hostname)
 
 	status_file = config.get("status_file", "/var/lib/humbackup/status.json")
-	state = read_state(status_file)
+	state = read_state(status_file, logger)
 	state.setdefault("sections", {})
 
 	now = utc_now()
@@ -293,6 +546,58 @@ def run_backup(args, config, logger):
 	errors = []
 	successes = []
 	skipped = []
+	# (section, detail) pairs so the notification e-mail can say *why* it failed.
+	failure_details = []
+
+	def record_failure(section_name, detail):
+		if section_name not in errors:
+			errors.append(section_name)
+		failure_details.append((section_name, detail))
+
+	# The lock is taken here, after the schedule is known, so that a run which
+	# cannot proceed can still report that backups are overdue.
+	lock_file = config.get("lock_file", DEFAULT_LOCK_FILE)
+	if lock_file is None:
+		lock_file = DEFAULT_LOCK_FILE
+	lock = BackupLock(lock_file)
+	runner_overdue = is_overdue(previous_last_run, expected_run_interval, missed_grace, now)
+	try:
+		leftover = lock.acquire()
+	except LockHeld as held:
+		detail = describe_holder(held.holder, held.age_seconds)
+		stuck_after = parse_interval(config.get("lock_stuck_after", "1d"), "lock_stuck_after")
+		stuck = False
+		if stuck_after and held.age_seconds is not None:
+			stuck = held.age_seconds > stuck_after["delta"].total_seconds()
+		if runner_overdue or stuck:
+			# A backup that has been running this long, or that has pushed the
+			# schedule past its deadline, is a fault in its own right.
+			lines = ["ABORTING: another humbackup run still holds the run lock.",
+				"Lock holder: " + detail,
+				"Lock file: " + str(lock_file)]
+			if runner_overdue:
+				lines.append("No completed backup run since " + str(to_iso(previous_last_run)) + ", which is past the expected interval.")
+			if stuck:
+				lines.append("The lock has been held longer than lock_stuck_after, so the running backup may be hung.")
+			lines.append("Check the process above before removing anything by hand.")
+			abort(config, logger, hostname, "backup still running", lines)
+		# A long backup overlapping the next run is normal, not a failure.
+		logger.info("Another humbackup run is still in progress, skipping this run.")
+		logger.info("Lock holder: %s", detail)
+		sys.exit(0)
+	except LockUnavailable as exc:
+		abort(config, logger, hostname, "lock unavailable",
+			["Unable to use the run lock file " + str(lock_file) + ": " + str(exc),
+			 "Run as root or set lock_file to a writable path in config.json."])
+
+	if leftover:
+		# flock let us in, so the previous holder is gone. Leftover content means
+		# it was killed before it could release: worth telling somebody about.
+		logger.warning("The previous run did not exit cleanly (%s)", describe_holder(leftover, None))
+		logger.warning("Its lock was reclaimed automatically; backups were not blocked.")
+		warnings.append("previous run did not exit cleanly")
+
+	check_duplicity(logger, config, hostname)
 
 	duplicity_options = build_common_options(config, for_backup=True)
 	env = build_env(config)
@@ -323,6 +628,7 @@ def run_backup(args, config, logger):
 			db_pass = section.get("password")
 			db_port = section.get("port")
 			db_type = section.get("db_type")
+			dump_env = os.environ.copy()
 
 			if db_type == "postgresql":
 				db_dump_cmds.append("touch " + source + "/pg_globals_dump.sql")
@@ -330,13 +636,17 @@ def run_backup(args, config, logger):
 				db_dump_cmds.append("pg_dumpall --globals-only -p " + db_port + " -U " + db_user + " > " + source + "/pg_globals_dump.sql")
 				db_dump_cmds.append("psql -p " + db_port + " -U " + db_user + " -d template1 -qAt -c \"select datname from pg_database where datallowconn\" | xargs -r -I X pg_dump -U " + db_user + " -C -f " + source + "/X.sql X")
 			if db_type == "mysql":
-				db_dump_cmds.append("mysql -s -r -u " + db_user + " -p" + db_pass + " -e 'show databases' | while read dbname; do mysqldump --single-transaction -u " + db_user + " -p" + db_pass + " $dbname -r " + source + "/${dbname}.sql; done")
+				# Pass the password in the environment. On the command line it would be
+				# visible in ps output and would be written to the log.
+				if db_pass:
+					dump_env["MYSQL_PWD"] = db_pass
+				db_dump_cmds.append("mysql -s -r -u " + db_user + " -e 'show databases' | while read dbname; do mysqldump --single-transaction -u " + db_user + " $dbname -r " + source + "/${dbname}.sql; done")
 
-			logger.info("Dumping databases:")
+			logger.info("Dumping databases for section: %s", section_name)
 			for cmd in db_dump_cmds:
-				rc, _, _ = run_cmd(cmd, logger, shell=True)
+				rc, dump_out, dump_err = run_cmd(cmd, logger, env=dump_env, shell=True)
 				if rc != 0:
-					raise RuntimeError("Database dump failed for " + section_name)
+					raise RuntimeError("Database dump failed for " + section_name + " (exit code " + str(rc) + ")\n" + last_lines(dump_err or dump_out))
 		else:
 			raise ValueError("Unsupported section type " + str(section_type))
 
@@ -379,14 +689,23 @@ def run_backup(args, config, logger):
 		cmd += duplicity_options + [source, target]
 
 		logger.info("Running %s backup for section: %s", backup_type if backup_type else "incremental", section_name)
-		rc, _, _ = run_cmd(cmd, logger, env=env)
+		rc, out, err = run_cmd(cmd, logger, env=env)
 		if rc != 0:
-			logger.error("Backup FAILED for section: %s", section_name)
-			errors.append(section_name)
+			logger.error("Backup FAILED for section: %s (duplicity exit code %d)", section_name, rc)
+			record_failure(section_name, "duplicity exited with code " + str(rc) + "\n" + last_lines(err or out))
 			section_state["last_result"] = "error"
 			return
-		else:
-			logger.info("Backup completed successfully for section: %s", section_name)
+
+		# Duplicity can exit 0 while reporting failed files in its statistics, so a
+		# zero exit code on its own is not proof of a good backup.
+		stats_errors = parse_duplicity_errors(out)
+		if stats_errors:
+			logger.error("Backup for section %s reported %d error(s) in duplicity statistics", section_name, stats_errors)
+			record_failure(section_name, "duplicity reported " + str(stats_errors) + " error(s) in its Backup Statistics\n" + last_lines(err or out))
+			section_state["last_result"] = "error"
+			return
+
+		logger.info("Backup completed successfully for section: %s", section_name)
 
 		section_state["last_backup"] = to_iso(now)
 		section_state["last_result"] = "success"
@@ -419,22 +738,33 @@ def run_backup(args, config, logger):
 
 	try:
 		logger.info("="*60)
-		logger.info("Starting backup run at %s", now.isoformat())
+		logger.info("Starting backup run at %s", to_iso(now))
+		logger.info("Host: %s", hostname)
 		if selected_section:
 			logger.info("Running for section: %s", selected_section)
 		else:
 			logger.info("Running for all sections")
 		logger.info("="*60)
 		
-		if lockfile:
-			with open(lockfile, "w") as f:
-				f.write(str(os.getpid()))
-
 		for section in config.get("sections", []):
-			backup_section(section)
+			section_name = section.get("name") or "<unnamed>"
+			try:
+				backup_section(section)
+			except Exception as exc:
+				# A failure in one section must not cost us the remaining sections,
+				# the status file, or the notification e-mail. logger.exception puts
+				# the traceback in the log instead of on bare stderr.
+				logger.exception("Unhandled error while backing up section %s", section_name)
+				record_failure(section_name, str(exc))
+				state["sections"].setdefault(section_name, {})["last_result"] = "error"
 
 		state["last_run"] = to_iso(now)
-		write_state(status_file, state)
+		try:
+			write_state(status_file, state)
+		except Exception as exc:
+			# Losing the status file breaks scheduling for every later run.
+			logger.error("Unable to write status file %s: %s", status_file, exc)
+			record_failure("status-file", "Unable to write status file " + str(status_file) + ": " + str(exc))
 
 		if is_overdue(previous_last_run, expected_run_interval, missed_grace, now):
 			warnings.append("Backup runner overdue")
@@ -452,32 +782,30 @@ def run_backup(args, config, logger):
 			logger.error("Errors in sections: %s", ", ".join(errors))
 
 		if config.get("email"):
-			should_send = False
-			if errors and config.get("email", {}).get("send_on_error", True):
-				should_send = True
-			if warnings and config.get("email", {}).get("send_on_warning", True):
-				should_send = True
-			if (not errors and not warnings) and config.get("email", {}).get("send_on_success", False):
-				should_send = True
-
-			if should_send:
 				subject_status = "OK"
 				if errors:
 					subject_status = "ERROR"
 				elif warnings:
 					subject_status = "WARNING"
-				subject = "Humbackup " + subject_status + " - " + now.strftime("%Y-%m-%d")
 				lines = []
-				lines.append("Run time: " + now.isoformat())
+				lines.append("Config: " + str(args.config))
 				lines.append("Success: " + (", ".join(successes) if successes else "none"))
 				lines.append("Skipped: " + (", ".join(skipped) if skipped else "none"))
 				lines.append("Errors: " + (", ".join(errors) if errors else "none"))
 				lines.append("Warnings: " + ("; ".join(warnings) if warnings else "none"))
-				send_email(config.get("email"), subject, "\n".join(lines), logger=logger)
+				if failure_details:
+					# Without this the reader only gets a section name and has to log in
+					# to the server to find out what happened.
+					lines.append("")
+					lines.append("Failure details:")
+					for failed_section, detail in failure_details:
+						lines.append("")
+						lines.append("--- " + failed_section + " ---")
+						lines.append(redact(detail))
+				notify(config, logger, subject_status, hostname, None, lines, now)
 
 	finally:
-		if lockfile and os.path.isfile(lockfile):
-			os.remove(lockfile)
+		lock.release()
 
 	end_time = utc_now()
 	duration = (end_time - now).total_seconds()
@@ -490,9 +818,14 @@ def run_backup(args, config, logger):
 		logger.info("Humbackup run completed SUCCESSFULLY after %.1f seconds", duration)
 	logger.info("="*60)
 
+	# Exit non-zero so cron, systemd and any monitoring can see the failure.
+	# Without this a completely failed run still looks successful to systemctl.
+	if errors:
+		sys.exit(1)
+
 
 def run_restore(args, config, logger):
-	check_duplicity(logger)
+	check_duplicity(logger, config)
 
 	if not args.section and not args.source_section:
 		logger.error("Restore requires --section (or --source-section for a cross-server restore)")
@@ -565,7 +898,7 @@ def run_restore(args, config, logger):
 
 def run_status(args, config, logger):
 	status_file = config.get("status_file", "/var/lib/humbackup/status.json")
-	state = read_state(status_file)
+	state = read_state(status_file, logger)
 	if not state:
 		print("No status found at " + status_file)
 		return
@@ -672,6 +1005,45 @@ def run_cleanup(args, config, logger):
 		logger.info("="*60)
 
 
+def run_notify_failure(args, config, logger):
+	"""Report a unit failure by e-mail. Invoked from systemd OnFailure=.
+
+	This is the backstop for failures the backup process cannot report itself:
+	an OOM kill, a timeout, a crash before logging starts.
+	"""
+	hostname = socket.gethostname()
+	unit = args.unit or "humbackup.service"
+	logger.error("Unit %s failed; sending a failure notification", unit)
+
+	lines = ["The systemd unit " + unit + " failed on " + hostname + ".",
+		"This notification comes from OnFailure=, so the backup run itself could",
+		"not report the problem (killed, timed out, or crashed before it could).",
+		""]
+
+	try:
+		result = run(["systemctl", "--no-pager", "--full", "status", unit], capture_output=True, text=True)
+		if result.stdout.strip():
+			lines.append("systemctl status:")
+			lines.append(result.stdout.strip())
+			lines.append("")
+	except OSError as exc:
+		lines.append("Unable to run systemctl: " + str(exc))
+
+	try:
+		result = run(["journalctl", "-u", unit, "-n", "50", "--no-pager"], capture_output=True, text=True)
+		if result.stdout.strip():
+			lines.append("Last 50 journal lines:")
+			lines.append(result.stdout.strip())
+	except OSError as exc:
+		lines.append("Unable to run journalctl: " + str(exc))
+
+	lines = [redact(line) for line in lines]
+	if notify(config, logger, "ERROR", hostname, unit + " failed", lines):
+		logger.info("Failure notification sent")
+	else:
+		logger.warning("Failure notification was not sent (e-mail disabled or send_on_error is off)")
+
+
 def find_default_config():
 	candidates = [
 		"/etc/humbackup/config.json",
@@ -695,6 +1067,7 @@ def parse_args():
   backup.py --config /home/humbackup/config.json restore --destination /tmp/restore --source-section home --source-user serverb --source-password 's3cr3t'
   backup.py --config /home/humbackup/config.json status
   backup.py --config /home/humbackup/config.json cleanup
+  backup.py --config /home/humbackup/config.json notify-failure humbackup.service
   backup.py --config /home/humbackup/config.json --section home cleanup
 """
 
@@ -727,6 +1100,9 @@ def parse_args():
 	cleanup_parser = subparsers.add_parser("cleanup", help="Remove old backups according to retention policies")
 	cleanup_parser.set_defaults()
 
+	notify_parser = subparsers.add_parser("notify-failure", help="Send a failure notification (used by systemd OnFailure=)")
+	notify_parser.add_argument("unit", nargs="?", help="Name of the unit that failed")
+
 	args = parser.parse_args()
 	if args.command is None:
 		parser.print_help()
@@ -745,15 +1121,25 @@ def parse_args():
 
 def main():
 	args = parse_args()
-	config = importConfig(args.config)
+	try:
+		config = importConfig(args.config)
+	except Exception as exc:
+		# The real logger needs the config, so bring up a default one purely to
+		# record why the config could not be read. Otherwise this is a bare
+		# traceback on stderr that reaches no log file at all.
+		setup_logger(None, "INFO").error("Unable to read config file %s: %s", args.config, exc)
+		sys.exit(1)
+	register_secrets(config, getattr(args, "source_password", None))
 	logger = setup_logger(config.get("log_file"), config.get("log_level", "INFO"))
 	install_dir = os.path.dirname(os.path.abspath(__file__))
 	logs_dir = os.path.join(install_dir, "logs")
 	run_log = os.path.join(logs_dir, "humbackup-" + utc_now().strftime("%Y%m%d-%H%M%S") + ".log")
 	try:
 		add_file_handler(logger, run_log)
-	except Exception:
-		logger.warning("Unable to write run log to %s", run_log)
+		prune_run_logs(logs_dir, config.get("run_log_retention", DEFAULT_RUN_LOG_RETENTION), logger)
+	except Exception as exc:
+		logger.warning("Unable to write run log to %s: %s", run_log, exc)
+	install_signal_handlers(logger)
 	logger.info("Humbackup version %s starting", VERSION)
 	logger.info("Using config file: %s", args.config)
 
@@ -768,6 +1154,9 @@ def main():
 		return
 	if args.command == "cleanup":
 		run_cleanup(args, config, logger)
+		return
+	if args.command == "notify-failure":
+		run_notify_failure(args, config, logger)
 		return
 
 	logger.error("Unknown command: %s", args.command)
