@@ -10,8 +10,10 @@ import calendar
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
+import stat
 import sys
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -21,6 +23,7 @@ import threading
 from util import (
 	BackupLock,
 	DEFAULT_LOCK_FILE,
+	DEFAULT_LOG_FILE,
 	LockHeld,
 	LockUnavailable,
 	add_file_handler,
@@ -916,6 +919,252 @@ def run_status(args, config, logger):
 		print("  last_result: " + str(info.get("last_result")))
 
 
+# ---------------------------------------------------------------------------
+# Configuration check
+# ---------------------------------------------------------------------------
+
+SSH_AUTH_METHODS = ("password", "pre-shared keys")
+# Every command each database type shells out to when it dumps.
+DB_TOOLS = {
+	"postgresql": ("pg_dumpall", "psql", "pg_dump"),
+	"mysql": ("mysql", "mysqldump"),
+}
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+class ConfigReport(object):
+	"""Collects findings so a check can report all of them at once.
+
+	validate_config() aborts on the first fault, which is what a backup run
+	wants and the opposite of what somebody editing config.json wants.
+	"""
+
+	def __init__(self):
+		self.findings = []
+
+	def error(self, where, message):
+		self.findings.append(("ERROR", where, message))
+
+	def warn(self, where, message):
+		self.findings.append(("WARNING", where, message))
+
+	def count(self, level):
+		return len([f for f in self.findings if f[0] == level])
+
+
+def check_interval(report, where, value, label):
+	if value is None:
+		return
+	try:
+		parse_interval(value, label)
+	except ValueError as exc:
+		report.error(where, str(exc) + " (try 1d, 12h, 2w, 3mo, or \"none\")")
+
+
+def check_writable(report, where, path, purpose, level="warn"):
+	"""Report whether `path` can be written, walking up to the nearest parent
+	that exists - the directories themselves are created on first use."""
+	target = os.path.dirname(os.path.abspath(path)) or "/"
+	existing = target
+	while existing != "/" and not os.path.isdir(existing):
+		existing = os.path.dirname(existing)
+	report_fn = report.error if level == "error" else report.warn
+	if not os.access(existing, os.W_OK):
+		if existing == target:
+			report_fn(where, existing + " is not writable, so " + purpose + " cannot be written")
+		else:
+			report_fn(where, target + " does not exist and " + existing + " is not writable, so it cannot be created")
+
+
+def check_section(report, index, section, seen):
+	where = "sections[%d]" % index
+	if not isinstance(section, dict):
+		report.error(where, "must be an object")
+		return
+
+	name = section.get("name")
+	if not name:
+		report.error(where + ".name", "missing; the name is both the remote directory and the state file key")
+	else:
+		where = "%s (%s)" % (where, name)
+		if name in seen:
+			report.error(where, "duplicate name; it would share a remote path and state entry with sections[%d]" % seen[name])
+		else:
+			seen[name] = index
+
+	section_type = section.get("type")
+	if section_type == "directory":
+		path = section.get("path")
+		if not path:
+			report.error(where + ".path", "missing")
+		elif not os.path.isdir(path):
+			report.error(where + ".path", str(path) + " does not exist")
+		elif not os.access(path, os.R_OK):
+			report.warn(where + ".path", str(path) + " is not readable by this user")
+	elif section_type == "database":
+		db_type = section.get("db_type")
+		if db_type not in DB_TOOLS:
+			report.error(where + ".db_type", "is %r; must be 'postgresql' or 'mysql'" % (db_type,))
+		else:
+			missing = [tool for tool in DB_TOOLS[db_type] if not shutil.which(tool)]
+			if missing:
+				report.error(where + ".db_type", "needs " + ", ".join(missing) + ", which " +
+					("is" if len(missing) == 1 else "are") + " not installed; re-run install.sh and say yes to the client tools")
+
+		dump_location = section.get("db_dump_location")
+		if not dump_location:
+			report.error(where + ".db_dump_location", "missing; the dump has nowhere to go")
+		else:
+			check_writable(report, where + ".db_dump_location", os.path.join(dump_location, "x"), "database dumps")
+
+		if not section.get("username"):
+			report.error(where + ".username", "missing; it is passed straight to the dump command")
+
+		# pg_dumpall/psql get the port concatenated into a shell command, so a
+		# number here is a TypeError halfway through the run rather than now.
+		if db_type == "postgresql" and not isinstance(section.get("port"), str):
+			report.error(where + ".port", "must be a string like \"5432\", not %r" % (section.get("port"),))
+	else:
+		report.error(where + ".type", "is %r; must be 'directory' or 'database'" % (section_type,))
+
+	for key in ("full_backup_interval", "incremental_interval", "missed_backup_grace"):
+		check_interval(report, where + "." + key, section.get(key), "section." + key)
+
+
+def check_config(config):
+	report = ConfigReport()
+
+	if not shutil.which("duplicity"):
+		report.error("duplicity", "is not installed or not on PATH; no backup can run")
+
+	for key in ("backup_server_address", "backup_server_user"):
+		if not config.get(key):
+			report.error(key, "missing; there is nowhere to send the backup")
+
+	method = config.get("ssh_authentication_method")
+	if method not in SSH_AUTH_METHODS:
+		report.error("ssh_authentication_method", "is %r; must be 'password' or 'pre-shared keys'" % (method,))
+	elif method == "password":
+		if not config.get("ssh_password"):
+			report.error("ssh_password", "empty, but ssh_authentication_method is 'password'")
+	else:
+		identity = config.get("ssh_identity_file")
+		if not identity:
+			report.error("ssh_identity_file", "missing, but ssh_authentication_method is 'pre-shared keys'")
+		elif not os.path.isfile(identity):
+			report.error("ssh_identity_file", str(identity) + " does not exist")
+		elif not os.access(identity, os.R_OK):
+			report.error("ssh_identity_file", str(identity) + " is not readable by this user")
+		elif stat.S_IMODE(os.stat(identity).st_mode) & 0o077:
+			report.warn("ssh_identity_file", "%s is mode %04o; ssh refuses a key that others can read"
+				% (identity, stat.S_IMODE(os.stat(identity).st_mode)))
+
+	if config.get("use_encryption"):
+		key_id = config.get("encryption_key_id")
+		if not key_id:
+			report.error("encryption_key_id", "missing, but use_encryption is true")
+		elif not shutil.which("gpg"):
+			report.warn("encryption_key_id", "gpg is not installed, so " + str(key_id) + " could not be verified")
+		elif run(["gpg", "--list-keys", str(key_id)], capture_output=True, text=True).returncode != 0:
+			report.error("encryption_key_id", str(key_id) + " is not in this user's gpg keyring")
+	elif config.get("encryption_key_id"):
+		report.warn("use_encryption", "is false, so encryption_key_id is ignored and backups are written unencrypted")
+
+	schedule = config.get("schedule")
+	if schedule is None:
+		schedule = {}
+	elif not isinstance(schedule, dict):
+		report.error("schedule", "must be an object")
+		schedule = {}
+	for key in ("full_backup_interval", "incremental_interval", "expected_run_interval", "missed_backup_grace"):
+		check_interval(report, "schedule." + key, schedule.get(key), key)
+	check_interval(report, "lock_stuck_after", config.get("lock_stuck_after"), "lock_stuck_after")
+
+	keep = config.get("full_backups_to_keep")
+	older = config.get("remove_older_than")
+	keep_off = keep is None or (isinstance(keep, str) and keep.lower() == "none")
+	older_off = older is None or (isinstance(older, str) and older.lower() == "none")
+	if not keep_off:
+		if not isinstance(keep, int) or isinstance(keep, bool):
+			report.error("full_backups_to_keep", "must be a whole number or \"none\", not %r" % (keep,))
+		elif keep < 1:
+			report.error("full_backups_to_keep", "must be at least 1, or cleanup would delete every backup")
+	if not older_off and duration_for_duplicity(older) is None:
+		report.error("remove_older_than", "%r is not a duration duplicity understands (try 1y, 6mo, 2w, 30d)" % (older,))
+	if not older_off and keep_off:
+		report.warn("remove_older_than", "is set but full_backups_to_keep is not, so remove-older-than is skipped every run")
+	if keep_off and older_off:
+		report.warn("full_backups_to_keep", "no retention is configured, so old backups accumulate on the server forever")
+
+	level = config.get("log_level", "INFO")
+	if str(level).upper() not in LOG_LEVELS:
+		report.warn("log_level", "is %r, which is not a level name, so INFO is used" % (level,))
+
+	log_file = config.get("log_file")
+	if log_file is None:
+		log_file = DEFAULT_LOG_FILE
+	if log_file:
+		check_writable(report, "log_file", log_file, "the log")
+	else:
+		report.warn("log_file", "is empty, so logging goes to the console only")
+	check_writable(report, "lock_file", config.get("lock_file") or DEFAULT_LOCK_FILE, "the run lock", level="error")
+	check_writable(report, "status_file", config.get("status_file") or "/var/lib/humbackup/status.json", "the status file")
+
+	email_config = config.get("email")
+	if not email_config:
+		report.warn("email", "is not configured, so nothing announces a failed backup")
+	elif not email_config.get("enabled"):
+		report.warn("email.enabled", "is false, so a failed backup will not reach anyone")
+	else:
+		for key in ("smtp_host", "from", "to"):
+			if not email_config.get(key):
+				report.error("email." + key, "missing; no mail can be sent without it")
+		if email_config.get("use_tls") and email_config.get("use_ssl"):
+			report.error("email", "use_tls and use_ssl are both true; starttls on an already-encrypted connection fails")
+		gates = (("send_on_error", True), ("send_on_warning", True), ("send_on_success", False))
+		if not [key for key, default in gates if email_config.get(key, default)]:
+			report.warn("email", "is enabled but every send_on_* is false, so no mail is ever sent")
+
+	sections = config.get("sections")
+	if not sections:
+		report.error("sections", "missing or empty; there is nothing to back up")
+	elif not isinstance(sections, list):
+		report.error("sections", "must be a list of section objects")
+	else:
+		seen = {}
+		for index, section in enumerate(sections):
+			check_section(report, index, section, seen)
+
+	return report
+
+
+def run_check(args, config, logger):
+	report = check_config(config)
+
+	print("Checking " + str(args.config))
+	print("")
+	for level, where, message in report.findings:
+		print("%-7s  %s: %s" % (level, where, message))
+
+	errors = report.count("ERROR")
+	warnings = report.count("WARNING")
+	if not report.findings:
+		print("No problems found.")
+	else:
+		print("")
+		print("%d error(s), %d warning(s)" % (errors, warnings))
+	print("")
+	print("This checks the file and the local machine only; it does not connect to "
+		+ str(config.get("backup_server_address") or "the backup server") + ".")
+	if os.geteuid() != 0:
+		# Backups run as root, so a path this user cannot write may well be fine.
+		print("Not running as root, so the log_file/lock_file/status_file results "
+			"describe this user's access, not the backup job's. Re-run with sudo.")
+
+	if errors or (args.strict and warnings):
+		sys.exit(1)
+
+
 def run_cleanup(args, config, logger):
 	validate_config(config, logger)
 	
@@ -1069,6 +1318,7 @@ def parse_args():
   backup.py --section home restore --destination /tmp/restore --date 2024-12-01
   backup.py restore --destination /tmp/restore --source-section home --source-user serverb --source-password 's3cr3t'
   backup.py status
+  backup.py check
   backup.py cleanup
   backup.py --section home cleanup
   backup.py notify-failure humbackup.service
@@ -1104,6 +1354,9 @@ Pass --config to work on a file somewhere else:
 
 	status_parser = subparsers.add_parser("status", help="Show last backup status")
 	status_parser.set_defaults()
+
+	check_parser = subparsers.add_parser("check", aliases=["validate"], help="Check config.json for problems without running anything")
+	check_parser.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors")
 
 	cleanup_parser = subparsers.add_parser("cleanup", help="Remove old backups according to retention policies")
 	cleanup_parser.set_defaults()
@@ -1164,6 +1417,9 @@ def main():
 		return
 	if args.command == "status":
 		run_status(args, config, logger)
+		return
+	if args.command in ("check", "validate"):
+		run_check(args, config, logger)
 		return
 	if args.command == "cleanup":
 		run_cleanup(args, config, logger)

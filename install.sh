@@ -403,6 +403,7 @@ fi
 
 echo
 echo "Check the result with:"
+echo "  sudo ${PREFIX}/backup.py --config ${PREFIX}/config.json check"
 echo "  sudo ${PREFIX}/backup.py --config ${PREFIX}/config.json status"
 echo "(Humbackup runs as root: config.json is mode 600 and ${LOG_DIR} is root-only,"
 echo " so the same command without sudo cannot read either.)"

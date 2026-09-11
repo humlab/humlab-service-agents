@@ -60,6 +60,7 @@ PREFIX=/opt/humbackup INSTALL_PG=n INSTALL_MY=n INSTALL_SYSTEMD=Y DISABLE_CRON=Y
 ```
 
 ### After upgrading
+- `sudo backup.py --config <config> check` should report no errors; it validates the migrated file without running anything.
 - `sudo backup.py --config <config> status` should print the existing history.
 - Review any line the migration marked `!`, especially if email notifications are still disabled.
 - Existing backup chains on the server are untouched; the schedule and retention behaviour are unchanged.
@@ -118,6 +119,18 @@ Restore a point in time:
 Show status:
 `./backup.py --config /path/to/config.json status`
 
+Check the configuration without running anything:
+`./backup.py --config /path/to/config.json check`
+
+## Checking the configuration
+`backup.py check` (or `validate`) reads `config.json`, reports everything wrong with it at once, and runs nothing. Worth doing after an upgrade or any hand edit, since most of what it catches would otherwise surface as a failed backup at 02:00.
+
+It checks that the destination and SSH authentication are complete and consistent, that `ssh_identity_file` exists and is not readable by other users, that `encryption_key_id` is in the keyring when `use_encryption` is on, that every interval and retention value parses the way `backup.py` will parse it, that `log_file`, `lock_file` and `status_file` can actually be written, that email is complete and will actually send, and per section: a unique name, a valid type, a directory that exists, and for databases a supported `db_type` with its client tools installed and a `port` of the type the dump command expects.
+
+It is offline: it never connects to the backup server. Run it as root, or the path checks describe your own access rather than the backup job's - it says so when you do.
+
+Exits `1` if there are errors, `0` if there are only warnings; `--strict` makes warnings fatal too.
+
 ## Scheduling and retention
 Scheduling is driven by the systemd timer installed by `install.sh`. The timer runs the backup job nightly (between 00:00 and 04:00 with randomized delay), and `backup.py` decides whether a full or incremental backup is due based on the schedule in `config.json`.
 
@@ -171,7 +184,7 @@ Every early abort - a configuration error, a missing duplicity, an unusable lock
 Note that these notifications still depend on the host being up and able to send mail. Detecting "the machine is gone" needs external monitoring that alarms on the *absence* of a successful run - the `last_run` timestamp in `status_file` is the value to watch.
 
 ### Exit codes
-`backup` and `cleanup` exit `1` if any section failed, and `0` otherwise, so cron, systemd, and monitoring can detect a failed run. A run skipped because another run is legitimately still in progress exits `0`. A section that fails does not stop the other sections: the run continues, the status file is still written, and the failure is reported in the summary and the notification email.
+`check` exits `1` if it found errors (`--strict` also counts warnings). `backup` and `cleanup` exit `1` if any section failed, and `0` otherwise, so cron, systemd, and monitoring can detect a failed run. A run skipped because another run is legitimately still in progress exits `0`. A section that fails does not stop the other sections: the run continues, the status file is still written, and the failure is reported in the summary and the notification email.
 
 A backup counts as failed if duplicity exits non-zero **or** reports a non-zero `Errors` count in its Backup Statistics.
 
