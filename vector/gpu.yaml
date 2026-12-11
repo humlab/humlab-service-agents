@@ -1,9 +1,12 @@
-# NVIDIA GPU metrics, installed only where nvidia-smi works (install.sh).
+# NVIDIA GPU metrics, installed wherever an NVIDIA driver is (install.sh).
 # humlab-gpu.service serves them on loopback. The name matches metrics_src_*,
 # so metrics_shape in vector.yaml sets the host tag and the prometheus sink
 # pushes them with the host metrics:
 #
-#   host_gpu_up                         1 while nvidia-smi answers
+#   host_gpu_up                         1 while nvidia-smi works, 0 while it fails
+#   host_gpu_failure_info               {reason} 1 while it fails: driver_mismatch
+#                                       (reboot pending), no_driver, no_devices,
+#                                       timeout, not_found, failed
 #   host_gpu_utilization_ratio          {gpu, name}  0-1
 #   host_gpu_memory_utilization_ratio   {gpu, name}  0-1, memory controller busy
 #   host_gpu_memory_used_bytes          {gpu, name}  VRAM in use

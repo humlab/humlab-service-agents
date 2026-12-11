@@ -1244,14 +1244,33 @@ def cmd_render(args) -> int:
 # Vector runs with PrivateDevices=yes, so it cannot open /dev/nvidia*. This
 # small exporter, in a unit of its own, runs nvidia-smi and serves the result
 # in the Prometheus text format on 127.0.0.1; Vector scrapes it (vector/gpu.yaml)
-# and pushes the metrics with the host metrics. Without a working nvidia-smi it
-# serves host_gpu_up 0 and nothing else.
+# and pushes the metrics with the host metrics.
+#
+# install.sh enables it wherever an NVIDIA driver is installed, working or not.
+# nvidia-smi is asked again at every scrape (at most every GPU_CACHE_SECS), so
+# the metrics follow the driver without an update: after a driver upgrade the
+# userspace library and the loaded kernel module differ until the next reboot,
+# and nvidia-smi fails until then. While it fails the exporter serves
+# host_gpu_up 0 and host_gpu_failure_info{reason="..."} 1.
 
 GPU_LISTEN = ("127.0.0.1", int(os.environ.get("HUMLAB_GPU_PORT", "9739")))
 GPU_QUERY = ("index,uuid,name,utilization.gpu,utilization.memory,memory.used,memory.total,"
              "temperature.gpu,power.draw")
 GPU_CACHE_SECS = 10.0
 MIB = 1024 * 1024
+# reason label -> what nvidia-smi says
+GPU_FAILURES = (
+    ("driver_mismatch", "version mismatch"),
+    ("no_driver", "couldn't communicate with the nvidia driver"),
+    ("no_driver", "nvidia-smi has failed"),
+    ("no_devices", "no devices were found"),
+)
+
+
+class GpuError(Exception):
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        self.reason, self.detail = reason, detail
 
 
 def nvidia_smi() -> str:
@@ -1259,13 +1278,28 @@ def nvidia_smi() -> str:
     return shutil.which("nvidia-smi", path=SAFE_PATH) or ""
 
 
+def nvidia_driver_installed() -> bool:
+    """An NVIDIA driver is installed, whether or not it works right now."""
+    return bool(nvidia_smi()) or Path("/sys/module/nvidia").exists() or Path("/proc/driver/nvidia").exists()
+
+
 def gpu_sample() -> list:
-    """One dict per GPU, from nvidia-smi. Raises on any failure."""
+    """One dict per GPU, from nvidia-smi. Raises GpuError on any failure."""
     exe = nvidia_smi()
     if not exe:
-        raise FileNotFoundError("nvidia-smi not found")
-    out = subprocess.run([exe, f"--query-gpu={GPU_QUERY}", "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True, timeout=10, check=True, env={"PATH": SAFE_PATH}).stdout
+        raise GpuError("not_found", "nvidia-smi not found")
+    try:
+        out = subprocess.run([exe, f"--query-gpu={GPU_QUERY}", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, check=True,
+                             env={"PATH": SAFE_PATH}).stdout
+    except subprocess.TimeoutExpired:
+        raise GpuError("timeout", "nvidia-smi did not answer within 10 s") from None
+    except subprocess.CalledProcessError as e:
+        text = " ".join(((e.stdout or "") + " " + (e.stderr or "")).split())[:300]
+        reason = next((r for r, needle in GPU_FAILURES if needle in text.lower()), "failed")
+        raise GpuError(reason, text or f"nvidia-smi exited with {e.returncode}") from None
+    except OSError as e:
+        raise GpuError("failed", str(e)) from None
 
     def num(v):
         try:
@@ -1284,16 +1318,19 @@ def gpu_sample() -> list:
             "memory_used": num(f[5]), "memory_total": num(f[6]),
             "temperature": num(f[7]), "power": num(f[8]),
         })
+    if not gpus:
+        raise GpuError("no_devices", " ".join(out.split())[:300] or "nvidia-smi lists no GPUs")
     return gpus
 
 
-def gpu_metrics(gpus) -> str:
-    """Prometheus text format. gpus is None when nvidia-smi failed."""
+def gpu_metrics(gpus, reason: str = "") -> str:
+    """Prometheus text format. gpus is None when nvidia-smi failed (reason says why)."""
     def label(v):
         return v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
 
     lines = ["# TYPE host_gpu_up gauge", f"host_gpu_up {0 if gpus is None else 1}"]
-    if not gpus:
+    if gpus is None:
+        lines += ["# TYPE host_gpu_failure_info gauge", f'host_gpu_failure_info{{reason="{label(reason or "failed")}"}} 1']
         return "\n".join(lines) + "\n"
     series = [
         ("host_gpu_utilization_ratio", "utilization", 0.01),
@@ -1316,33 +1353,30 @@ class GpuExporter:
         self.sample, self.clock = sample, clock
         self.lock = threading.Lock()
         self.cached_at, self.text = None, ""
-        self.failed = False
+        self.reason = None   # why the last sample failed, None while it works
 
     def render(self) -> str:
         with self.lock:
             now = self.clock()
             if self.cached_at is None or now - self.cached_at >= GPU_CACHE_SECS:
                 try:
-                    gpus = self.sample()
-                    if self.failed:
+                    gpus, reason = self.sample(), None
+                    if self.reason:
                         log("nvidia-smi works again")
-                    self.failed = False
-                except (OSError, subprocess.SubprocessError) as e:
-                    if not self.failed:   # say so once, not every scrape
-                        log(f"nvidia-smi failed: {e}")
-                    self.failed, gpus = True, None
-                self.cached_at, self.text = now, gpu_metrics(gpus)
+                except GpuError as e:
+                    gpus, reason = None, e.reason
+                    if reason != self.reason:   # say so when it changes, not every scrape
+                        log(f"nvidia-smi fails ({reason}): {e.detail}")
+                self.reason = reason
+                self.cached_at, self.text = now, gpu_metrics(gpus, reason or "")
             return self.text
 
 
 def cmd_gpu_check(args) -> int:
     try:
         gpus = gpu_sample()
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"no usable NVIDIA GPU: {e}")
-        return 1
-    if not gpus:
-        print("nvidia-smi lists no GPUs")
+    except GpuError as e:
+        print(f"no usable NVIDIA GPU ({e.reason}): {e.detail}")
         return 1
     for g in gpus:
         print(f"GPU {g['gpu']}: {g['name']}")

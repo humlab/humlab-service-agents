@@ -1,7 +1,7 @@
 [Unit]
 Description=Humlab agents: NVIDIA GPU metrics for Vector (127.0.0.1:9739)
 Documentation=https://github.com/humlab/humlab-service-agents
-# Enabled by install.sh only where nvidia-smi works.
+# Enabled by install.sh wherever an NVIDIA driver is installed, working or not.
 Before=humlab-vector.service
 
 [Service]

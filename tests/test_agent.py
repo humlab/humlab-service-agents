@@ -203,11 +203,19 @@ class Gpu(unittest.TestCase):
     SMI = ("0, GPU-aaa, NVIDIA A100-SXM4-40GB, 37, 12, 2048, 40960, 51, 88.50\n"
            "1, GPU-bbb, NVIDIA A100-SXM4-40GB, [N/A], [N/A], 0, 40960, [N/A], [N/A]\n")
 
-    def sample(self, out):
-        done = SimpleNamespace(stdout=out)
+    def sample(self, out=None, error=None):
+        def run(*a, **k):
+            if error:
+                raise error
+            return SimpleNamespace(stdout=out)
         with mock.patch.object(ha, "nvidia_smi", return_value="/usr/bin/nvidia-smi"), \
-                mock.patch.object(ha.subprocess, "run", return_value=done):
+                mock.patch.object(ha.subprocess, "run", side_effect=run):
             return ha.gpu_sample()
+
+    def reason(self, **kw):
+        with self.assertRaises(ha.GpuError) as cm:
+            self.sample(**kw)
+        return cm.exception.reason
 
     def test_parse_and_render(self):
         gpus = self.sample(self.SMI)
@@ -215,40 +223,64 @@ class Gpu(unittest.TestCase):
         self.assertIsNone(gpus[1]["utilization"])
         text = ha.gpu_metrics(gpus)
         self.assertIn("host_gpu_up 1", text)
+        self.assertNotIn("host_gpu_failure_info", text)
         self.assertIn('host_gpu_utilization_ratio{gpu="0",name="NVIDIA A100-SXM4-40GB"} 0.37', text)
         self.assertIn('host_gpu_memory_used_bytes{gpu="0",name="NVIDIA A100-SXM4-40GB"} 2147483648', text)
         # A value nvidia-smi cannot give is left out, not sent as 0.
         self.assertNotIn('host_gpu_utilization_ratio{gpu="1"', text)
 
-    def test_no_nvidia_smi(self):
+    def test_failure_reasons(self):
+        mismatch = ha.subprocess.CalledProcessError(
+            18, "nvidia-smi", output="Failed to initialize NVML: Driver/library version mismatch\n"
+                                     "NVML library version: 595.112\n", stderr="")
+        self.assertEqual(self.reason(error=mismatch), "driver_mismatch")
+        no_driver = ha.subprocess.CalledProcessError(
+            9, "nvidia-smi", output="", stderr="NVIDIA-SMI has failed because it couldn't communicate "
+                                               "with the NVIDIA driver.")
+        self.assertEqual(self.reason(error=no_driver), "no_driver")
+        self.assertEqual(self.reason(error=ha.subprocess.TimeoutExpired("nvidia-smi", 10)), "timeout")
+        self.assertEqual(self.reason(out="No devices were found\n"), "no_devices")
+        self.assertEqual(self.reason(error=ha.subprocess.CalledProcessError(1, "x", "", "odd")), "failed")
         with mock.patch.object(ha, "nvidia_smi", return_value=""):
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaises(ha.GpuError) as cm:
                 ha.gpu_sample()
-        self.assertEqual(ha.gpu_metrics(None), "# TYPE host_gpu_up gauge\nhost_gpu_up 0\n")
+        self.assertEqual(cm.exception.reason, "not_found")
 
-    def test_exporter_caches_and_recovers(self):
+    def test_failure_metrics(self):
+        self.assertEqual(ha.gpu_metrics(None, "driver_mismatch"),
+                         "# TYPE host_gpu_up gauge\nhost_gpu_up 0\n"
+                         "# TYPE host_gpu_failure_info gauge\nhost_gpu_failure_info{reason=\"driver_mismatch\"} 1\n")
+
+    def test_exporter_follows_the_driver(self):
+        """Fails after a driver upgrade, recovers after the reboot, no restart needed."""
+        state = {"broken": False}
         calls = []
         now = [0.0]
 
         def sample():
             calls.append(now[0])
-            if len(calls) == 2:
-                raise ha.subprocess.TimeoutExpired("nvidia-smi", 10)
+            if state["broken"]:
+                raise ha.GpuError("driver_mismatch", "Driver/library version mismatch")
             return self.sample(self.SMI)
 
         e = ha.GpuExporter(sample=sample, clock=lambda: now[0])
-        with contextlib.redirect_stderr(io.StringIO()):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
             self.assertIn("host_gpu_up 1", e.render())
             now[0] = 5
             e.render()
             self.assertEqual(len(calls), 1)          # cached
-            now[0] = 11
-            self.assertIn("host_gpu_up 0", e.render())
-            now[0] = 22
-            self.assertIn("host_gpu_up 1", e.render())
-
-    def test_odd_lines_ignored(self):
-        self.assertEqual(self.sample("No devices were found\n"), [])
+            state["broken"] = True
+            for t in (11, 22, 33):                     # logged once, not every scrape
+                now[0] = t
+                self.assertIn('reason="driver_mismatch"', e.render())
+            state["broken"] = False
+            now[0] = 44
+            text = e.render()
+        self.assertIn("host_gpu_up 1", text)
+        self.assertNotIn("failure", text)
+        self.assertEqual(err.getvalue().count("nvidia-smi fails"), 1)
+        self.assertEqual(err.getvalue().count("works again"), 1)
 
 
 if __name__ == "__main__":

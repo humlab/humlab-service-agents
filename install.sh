@@ -224,8 +224,8 @@ SERVICE_EXPIRE_DAYS=$(env_get SERVICE_EXPIRE_DAYS 60)
 # Docker container logs when Docker does not log to journald: api or skip.
 DOCKER_LOGS=$(env_get DOCKER_LOGS "")
 
-# NVIDIA GPU metrics (humlab-gpu.service): nvidia or none. Detected by every
-# install and update, not a setting.
+# NVIDIA GPU metrics (humlab-gpu.service): nvidia (a driver is installed) or
+# none. Detected by every install and update, not a setting.
 GPU=$(env_get GPU none)
 
 # Paths used in the Vector config.
@@ -348,14 +348,22 @@ configure_docker_logs() {
     fi
 }
 
-# NVIDIA GPUs: where nvidia-smi works, run humlab-gpu.service and let Vector
-# scrape it (vector/gpu.yaml). Elsewhere neither is active, so servers without
-# a GPU, or without the driver, are unaffected. Checked again by every update:
-# run "sudo ./install.sh update" after adding a GPU or its driver.
+# NVIDIA GPUs: wherever an NVIDIA driver is installed, run humlab-gpu.service
+# and let Vector scrape it (vector/gpu.yaml), whether nvidia-smi works right now
+# or not. The service asks nvidia-smi again at every scrape, so it follows the
+# driver by itself: after a driver upgrade nvidia-smi fails ("Driver/library
+# version mismatch") until the next reboot, and the dashboard shows that. Servers
+# without an NVIDIA driver are unaffected; after installing one, run
+# "sudo ./install.sh update" once.
 configure_gpu() {
-    local group
-    if "$CLI" gpu-check >/dev/null 2>&1; then
-        log "NVIDIA GPU found ($("$CLI" gpu-check | paste -sd ';' -)); collecting GPU metrics"
+    local group check
+    if have_cmd nvidia-smi || [ -d /sys/module/nvidia ] || [ -d /proc/driver/nvidia ]; then
+        if check=$("$CLI" gpu-check 2>&1); then
+            log "NVIDIA GPU found ($(paste -sd ';' - <<<"$check")); collecting GPU metrics"
+        else
+            warn "NVIDIA driver installed, but nvidia-smi fails now: $check"
+            warn "Collecting anyway: GPU metrics start by themselves once it works (after a reboot, if the driver was upgraded)."
+        fi
         install -m 640 -o root -g humlab-vector "$SCRIPT_DIR/vector/gpu.yaml" "$VECTOR_CONF_DIR/gpu.yaml"
         rm -f "$GPU_DROPIN"
         # The service runs as a dynamic user: give it the device's group if the

@@ -47,15 +47,19 @@ users' accounts.
 | `humlab-sbom.timer` (daily) | root, dropping privileges | Saves each image as its owner (rootless Podman) or as root (Docker, rootful Podman), and runs Syft as the owner or as `humlab-sbom`. |
 | `humlab-gpu.service` (only with an NVIDIA GPU) | a dynamic user | Run `nvidia-smi` and serve the numbers on `127.0.0.1:9739`. The only agent that opens `/dev/nvidia*`; Vector keeps `PrivateDevices=yes`. |
 
-**GPUs.** Every install and update runs `humlab-agents gpu-check`. Where
-`nvidia-smi` lists a GPU, it enables `humlab-gpu.service` and adds
-`vector/gpu.yaml`, so the metrics `host_gpu_utilization_ratio`,
+**GPUs.** Wherever an NVIDIA driver is installed (`nvidia-smi` or the `nvidia`
+kernel module), install and update enable `humlab-gpu.service` and add
+`vector/gpu.yaml`, whether `nvidia-smi` works at that moment or not. The
+service asks `nvidia-smi` again at every scrape, so it follows the driver by
+itself. While `nvidia-smi` works, the metrics `host_gpu_utilization_ratio`,
 `host_gpu_memory_used_bytes`, `host_gpu_memory_total_bytes`,
 `host_gpu_temperature_celsius` and `host_gpu_power_watts` (labels `gpu`,
-`name`) go out with the host metrics. Elsewhere both stay off. If
-`nvidia-smi` stops working later, the service reports `host_gpu_up 0` instead
-of failing. After adding a GPU or its driver, run `sudo ./install.sh update`.
-Nothing changes on blackbox.
+`name`) go out with the host metrics. While it fails it sends `host_gpu_up 0` and
+`host_gpu_failure_info{reason}`. The usual reason is `driver_mismatch`: the
+driver package was upgraded but the old kernel module is still loaded, which
+lasts until the next reboot. GPU metrics resume by themselves after it, with no
+update. Servers without an NVIDIA driver are unaffected; after installing one,
+run `sudo ./install.sh update` once. Nothing changes on blackbox.
 
 Passwords and the API key are root-only files in `/etc/humlab-agents/secrets/`.
 Vector gets its two passwords through systemd credentials; the Dependency-Track
