@@ -7,6 +7,7 @@ Client side of the blackbox monitoring stack. One install per server sends:
 | Container logs (stdout/stderr) | OpenSearch, `logs-container-<server>_YYYY.MM` | Vector reads the journal |
 | Host logs (warnings and worse, plus sshd and authentication events) | OpenSearch, `logs-syslog-<server>_YYYY.MM` | Vector reads the journal |
 | Host metrics and per-container CPU/memory | Prometheus remote write | Vector `host_metrics` |
+| NVIDIA GPU load, VRAM, temperature, power (only where `nvidia-smi` works) | Prometheus remote write | `humlab-gpu.service`, scraped by Vector |
 | SBOM per container image, daily | Dependency-Track | Syft |
 
 Some log lines are never sent: kernel firewall drops (`[UFW BLOCK]`), container
@@ -44,6 +45,17 @@ users' accounts.
 | `humlab-inventory.timer` (every 2 min) | root | List running containers, to map them to services. Switches to the owning user for rootless Podman. |
 | `humlab-discover.timer` (nightly, 23:30) | root | Register new services and unregister long-gone ones (next section). |
 | `humlab-sbom.timer` (daily) | root, dropping privileges | Saves each image as its owner (rootless Podman) or as root (Docker, rootful Podman), and runs Syft as the owner or as `humlab-sbom`. |
+| `humlab-gpu.service` (only with an NVIDIA GPU) | a dynamic user | Run `nvidia-smi` and serve the numbers on `127.0.0.1:9739`. The only agent that opens `/dev/nvidia*`; Vector keeps `PrivateDevices=yes`. |
+
+**GPUs.** Every install and update runs `humlab-agents gpu-check`. Where
+`nvidia-smi` lists a GPU, it enables `humlab-gpu.service` and adds
+`vector/gpu.yaml`, so the metrics `host_gpu_utilization_ratio`,
+`host_gpu_memory_used_bytes`, `host_gpu_memory_total_bytes`,
+`host_gpu_temperature_celsius` and `host_gpu_power_watts` (labels `gpu`,
+`name`) go out with the host metrics. Elsewhere both stay off. If
+`nvidia-smi` stops working later, the service reports `host_gpu_up 0` instead
+of failing. After adding a GPU or its driver, run `sudo ./install.sh update`.
+Nothing changes on blackbox.
 
 Passwords and the API key are root-only files in `/etc/humlab-agents/secrets/`.
 Vector gets its two passwords through systemd credentials; the Dependency-Track

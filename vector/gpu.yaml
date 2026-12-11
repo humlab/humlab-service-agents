@@ -1,0 +1,19 @@
+# NVIDIA GPU metrics, installed only where nvidia-smi works (install.sh).
+# humlab-gpu.service serves them on loopback. The name matches metrics_src_*,
+# so metrics_shape in vector.yaml sets the host tag and the prometheus sink
+# pushes them with the host metrics:
+#
+#   host_gpu_up                         1 while nvidia-smi answers
+#   host_gpu_utilization_ratio          {gpu, name}  0-1
+#   host_gpu_memory_utilization_ratio   {gpu, name}  0-1, memory controller busy
+#   host_gpu_memory_used_bytes          {gpu, name}  VRAM in use
+#   host_gpu_memory_total_bytes         {gpu, name}
+#   host_gpu_temperature_celsius        {gpu, name}
+#   host_gpu_power_watts                {gpu, name}
+
+sources:
+  metrics_src_gpu:
+    type: prometheus_scrape
+    endpoints: ["http://127.0.0.1:9739/metrics"]
+    scrape_interval_secs: 30
+    scrape_timeout_secs: 15

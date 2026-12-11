@@ -8,8 +8,11 @@
   humlab-agents inventory          Map running containers to services for Vector
   humlab-agents sbom [SERVICE...]  Scan images with syft, upload to Dependency-Track
   humlab-agents render TPL ENV     Fill @NAME@ placeholders in TPL from ENV
+  humlab-agents gpu-check          Exit 0 if nvidia-smi works here (install.sh)
+  humlab-agents gpu-exporter       Serve NVIDIA GPU metrics on 127.0.0.1 for Vector
 
-Runs as root (from install.sh or systemd). Talks to a rootless Podman only as
+Runs as root (from install.sh or systemd), except gpu-exporter, which runs as
+an unprivileged dynamic user in humlab-gpu.service. Talks to a rootless Podman only as
 the user who owns it, and runs syft unprivileged. Standard library only.
 """
 
@@ -25,12 +28,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 CONF_DIR = Path(os.environ.get("HUMLAB_AGENTS_CONF", "/etc/humlab-agents"))
@@ -1233,6 +1239,140 @@ def cmd_render(args) -> int:
     sys.stdout.write(text)
     return 0
 
+# --- GPU metrics (humlab-gpu.service) ---
+#
+# Vector runs with PrivateDevices=yes, so it cannot open /dev/nvidia*. This
+# small exporter, in a unit of its own, runs nvidia-smi and serves the result
+# in the Prometheus text format on 127.0.0.1; Vector scrapes it (vector/gpu.yaml)
+# and pushes the metrics with the host metrics. Without a working nvidia-smi it
+# serves host_gpu_up 0 and nothing else.
+
+GPU_LISTEN = ("127.0.0.1", int(os.environ.get("HUMLAB_GPU_PORT", "9739")))
+GPU_QUERY = ("index,uuid,name,utilization.gpu,utilization.memory,memory.used,memory.total,"
+             "temperature.gpu,power.draw")
+GPU_CACHE_SECS = 10.0
+MIB = 1024 * 1024
+
+
+def nvidia_smi() -> str:
+    """Path of nvidia-smi, or empty."""
+    return shutil.which("nvidia-smi", path=SAFE_PATH) or ""
+
+
+def gpu_sample() -> list:
+    """One dict per GPU, from nvidia-smi. Raises on any failure."""
+    exe = nvidia_smi()
+    if not exe:
+        raise FileNotFoundError("nvidia-smi not found")
+    out = subprocess.run([exe, f"--query-gpu={GPU_QUERY}", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, timeout=10, check=True, env={"PATH": SAFE_PATH}).stdout
+
+    def num(v):
+        try:
+            return float(v)
+        except ValueError:   # "[N/A]", "[Not Supported]"
+            return None
+
+    gpus = []
+    for line in out.splitlines():
+        f = [x.strip() for x in line.split(",")]
+        if len(f) != 9 or not f[0].isdigit():
+            continue
+        gpus.append({
+            "gpu": f[0], "uuid": f[1], "name": CONTROL_CHARS.sub("", f[2])[:100],
+            "utilization": num(f[3]), "memory_utilization": num(f[4]),
+            "memory_used": num(f[5]), "memory_total": num(f[6]),
+            "temperature": num(f[7]), "power": num(f[8]),
+        })
+    return gpus
+
+
+def gpu_metrics(gpus) -> str:
+    """Prometheus text format. gpus is None when nvidia-smi failed."""
+    def label(v):
+        return v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+    lines = ["# TYPE host_gpu_up gauge", f"host_gpu_up {0 if gpus is None else 1}"]
+    if not gpus:
+        return "\n".join(lines) + "\n"
+    series = [
+        ("host_gpu_utilization_ratio", "utilization", 0.01),
+        ("host_gpu_memory_utilization_ratio", "memory_utilization", 0.01),
+        ("host_gpu_memory_used_bytes", "memory_used", MIB),
+        ("host_gpu_memory_total_bytes", "memory_total", MIB),
+        ("host_gpu_temperature_celsius", "temperature", 1),
+        ("host_gpu_power_watts", "power", 1),
+    ]
+    for name, key, scale in series:
+        lines.append(f"# TYPE {name} gauge")
+        for g in gpus:
+            if g[key] is not None:
+                lines.append(f'{name}{{gpu="{g["gpu"]}",name="{label(g["name"])}"}} {g[key] * scale:.12g}')
+    return "\n".join(lines) + "\n"
+
+
+class GpuExporter:
+    def __init__(self, sample=gpu_sample, clock=time.monotonic):
+        self.sample, self.clock = sample, clock
+        self.lock = threading.Lock()
+        self.cached_at, self.text = None, ""
+        self.failed = False
+
+    def render(self) -> str:
+        with self.lock:
+            now = self.clock()
+            if self.cached_at is None or now - self.cached_at >= GPU_CACHE_SECS:
+                try:
+                    gpus = self.sample()
+                    if self.failed:
+                        log("nvidia-smi works again")
+                    self.failed = False
+                except (OSError, subprocess.SubprocessError) as e:
+                    if not self.failed:   # say so once, not every scrape
+                        log(f"nvidia-smi failed: {e}")
+                    self.failed, gpus = True, None
+                self.cached_at, self.text = now, gpu_metrics(gpus)
+            return self.text
+
+
+def cmd_gpu_check(args) -> int:
+    try:
+        gpus = gpu_sample()
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"no usable NVIDIA GPU: {e}")
+        return 1
+    if not gpus:
+        print("nvidia-smi lists no GPUs")
+        return 1
+    for g in gpus:
+        print(f"GPU {g['gpu']}: {g['name']}")
+    return 0
+
+
+def cmd_gpu_exporter(args) -> int:
+    exporter = GpuExporter()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path != "/metrics":
+                self.send_error(404)
+                return
+            body = exporter.render().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(GPU_LISTEN, Handler)
+    log(f"Serving GPU metrics on http://{GPU_LISTEN[0]}:{GPU_LISTEN[1]}/metrics")
+    exporter.render()   # logs once now if nvidia-smi does not work
+    server.serve_forever()
+    return 0
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="humlab-agents", description=__doc__.split("\n\n")[0])
@@ -1257,6 +1397,9 @@ def main() -> int:
     p.add_argument("template")
     p.add_argument("env_file")
     p.set_defaults(func=cmd_render)
+    sub.add_parser("gpu-check", help="exit 0 if nvidia-smi works here").set_defaults(func=cmd_gpu_check)
+    sub.add_parser("gpu-exporter", help="serve NVIDIA GPU metrics on 127.0.0.1 for Vector").set_defaults(
+        func=cmd_gpu_exporter)
     args = parser.parse_args()
     return args.func(args)
 

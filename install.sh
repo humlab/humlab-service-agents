@@ -52,7 +52,8 @@ CLI=/usr/local/bin/humlab-agents
 TIMERS=(humlab-inventory.timer humlab-sbom.timer humlab-discover.timer)
 ENROLLED=0
 UNITS=(humlab-vector.service humlab-inventory.service humlab-inventory.timer humlab-sbom.service humlab-sbom.timer
-       humlab-discover.service humlab-discover.timer)
+       humlab-discover.service humlab-discover.timer humlab-gpu.service)
+GPU_DROPIN=$UNIT_DIR/humlab-gpu.service.d/group.conf
 
 # Agents the previous per-user installer put in each service user's home, and a
 # line that only its env file for that agent contains. Env files are deleted
@@ -223,6 +224,10 @@ SERVICE_EXPIRE_DAYS=$(env_get SERVICE_EXPIRE_DAYS 60)
 # Docker container logs when Docker does not log to journald: api or skip.
 DOCKER_LOGS=$(env_get DOCKER_LOGS "")
 
+# NVIDIA GPU metrics (humlab-gpu.service): nvidia or none. Detected by every
+# install and update, not a setting.
+GPU=$(env_get GPU none)
+
 # Paths used in the Vector config.
 DATA_DIR=/var/lib/humlab-vector
 CREDENTIALS_DIR=/run/credentials/humlab-vector.service
@@ -343,6 +348,37 @@ configure_docker_logs() {
     fi
 }
 
+# NVIDIA GPUs: where nvidia-smi works, run humlab-gpu.service and let Vector
+# scrape it (vector/gpu.yaml). Elsewhere neither is active, so servers without
+# a GPU, or without the driver, are unaffected. Checked again by every update:
+# run "sudo ./install.sh update" after adding a GPU or its driver.
+configure_gpu() {
+    local group
+    if "$CLI" gpu-check >/dev/null 2>&1; then
+        log "NVIDIA GPU found ($("$CLI" gpu-check | paste -sd ';' -)); collecting GPU metrics"
+        install -m 640 -o root -g humlab-vector "$SCRIPT_DIR/vector/gpu.yaml" "$VECTOR_CONF_DIR/gpu.yaml"
+        rm -f "$GPU_DROPIN"
+        # The service runs as a dynamic user: give it the device's group if the
+        # device is not open to everyone.
+        if [ -e /dev/nvidia0 ] && [ "$(stat -c %a /dev/nvidia0)" != 666 ]; then
+            group=$(stat -c %G /dev/nvidia0)
+            if [ "$group" != root ]; then
+                install -d -m 755 "$(dirname "$GPU_DROPIN")"
+                printf '[Service]\nSupplementaryGroups=%s\n' "$group" >"$GPU_DROPIN"
+            fi
+        fi
+        systemctl daemon-reload
+        systemctl enable humlab-gpu.service >/dev/null 2>&1
+        systemctl restart humlab-gpu.service
+        set_env GPU nvidia
+    else
+        rm -f "$VECTOR_CONF_DIR/gpu.yaml" "$GPU_DROPIN"
+        rmdir "$(dirname "$GPU_DROPIN")" 2>/dev/null || true
+        systemctl disable --now humlab-gpu.service >/dev/null 2>&1 || true
+        set_env GPU none
+    fi
+}
+
 install_files() {
     log "Installing agent files"
     install -d -m 755 "$LIB_DIR" /var/lib/humlab-agents
@@ -438,6 +474,7 @@ start_agents() {
     log "Starting agents"
     systemctl daemon-reload
     "$CLI" inventory --no-reload
+    configure_gpu
     "$BIN_DIR/vector" validate --no-environment --config-dir "$VECTOR_CONF_DIR" >/dev/null \
         || { "$BIN_DIR/vector" validate --no-environment --config-dir "$VECTOR_CONF_DIR" >&2; fail "Vector config is invalid"; }
     systemctl enable --now "${TIMERS[@]}" >/dev/null
@@ -597,8 +634,8 @@ do_uninstall() {
     systemctl disable --now "${UNITS[@]}" 2>/dev/null || true
     local u
     for u in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$u"; done
-    rm -f "$DOCKER_DROPIN"
-    rmdir "$(dirname "$DOCKER_DROPIN")" 2>/dev/null || true
+    rm -f "$DOCKER_DROPIN" "$GPU_DROPIN"
+    rmdir "$(dirname "$DOCKER_DROPIN")" "$(dirname "$GPU_DROPIN")" 2>/dev/null || true
     systemctl daemon-reload
     rm -f "$CLI"
     rm -rf -- "$LIB_DIR"
@@ -668,6 +705,7 @@ menu_header() {
     echo
     echo "=== Humlab agents: $(env_get HOST_NAME "?") -> $(env_get DOMAIN "?") ==="
     echo "  Log and metric shipping: $(systemctl is-active humlab-vector.service 2>/dev/null || true)"
+    [ "$(env_get GPU none)" = nvidia ] && echo "  GPU metrics:             $(systemctl is-active humlab-gpu.service 2>/dev/null || true)"
     echo "  Registered services:     ${count:-0}"
     if [ -n "$when" ]; then
         echo "  Last SBOM scan:          $([ "$scan" = success ] && echo OK || echo "failed ($scan)"), $when"

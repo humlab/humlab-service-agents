@@ -199,5 +199,57 @@ class ScanImage(unittest.TestCase):
         self.assertEqual(chowns[0][0], seen["tmp"])
 
 
+class Gpu(unittest.TestCase):
+    SMI = ("0, GPU-aaa, NVIDIA A100-SXM4-40GB, 37, 12, 2048, 40960, 51, 88.50\n"
+           "1, GPU-bbb, NVIDIA A100-SXM4-40GB, [N/A], [N/A], 0, 40960, [N/A], [N/A]\n")
+
+    def sample(self, out):
+        done = SimpleNamespace(stdout=out)
+        with mock.patch.object(ha, "nvidia_smi", return_value="/usr/bin/nvidia-smi"), \
+                mock.patch.object(ha.subprocess, "run", return_value=done):
+            return ha.gpu_sample()
+
+    def test_parse_and_render(self):
+        gpus = self.sample(self.SMI)
+        self.assertEqual([g["gpu"] for g in gpus], ["0", "1"])
+        self.assertIsNone(gpus[1]["utilization"])
+        text = ha.gpu_metrics(gpus)
+        self.assertIn("host_gpu_up 1", text)
+        self.assertIn('host_gpu_utilization_ratio{gpu="0",name="NVIDIA A100-SXM4-40GB"} 0.37', text)
+        self.assertIn('host_gpu_memory_used_bytes{gpu="0",name="NVIDIA A100-SXM4-40GB"} 2147483648', text)
+        # A value nvidia-smi cannot give is left out, not sent as 0.
+        self.assertNotIn('host_gpu_utilization_ratio{gpu="1"', text)
+
+    def test_no_nvidia_smi(self):
+        with mock.patch.object(ha, "nvidia_smi", return_value=""):
+            with self.assertRaises(FileNotFoundError):
+                ha.gpu_sample()
+        self.assertEqual(ha.gpu_metrics(None), "# TYPE host_gpu_up gauge\nhost_gpu_up 0\n")
+
+    def test_exporter_caches_and_recovers(self):
+        calls = []
+        now = [0.0]
+
+        def sample():
+            calls.append(now[0])
+            if len(calls) == 2:
+                raise ha.subprocess.TimeoutExpired("nvidia-smi", 10)
+            return self.sample(self.SMI)
+
+        e = ha.GpuExporter(sample=sample, clock=lambda: now[0])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("host_gpu_up 1", e.render())
+            now[0] = 5
+            e.render()
+            self.assertEqual(len(calls), 1)          # cached
+            now[0] = 11
+            self.assertIn("host_gpu_up 0", e.render())
+            now[0] = 22
+            self.assertIn("host_gpu_up 1", e.render())
+
+    def test_odd_lines_ignored(self):
+        self.assertEqual(self.sample("No devices were found\n"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

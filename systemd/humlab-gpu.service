@@ -1,0 +1,44 @@
+[Unit]
+Description=Humlab agents: NVIDIA GPU metrics for Vector (127.0.0.1:9739)
+Documentation=https://github.com/humlab/humlab-service-agents
+# Enabled by install.sh only where nvidia-smi works.
+Before=humlab-vector.service
+
+[Service]
+# Vector itself runs with PrivateDevices=yes; this unit is the only part of
+# the agents that opens /dev/nvidia*. It runs nvidia-smi and serves the
+# numbers on loopback, where Vector scrapes them (vector/gpu.yaml).
+ExecStart=/usr/bin/python3 /usr/local/lib/humlab-agents/humlab_agents.py gpu-exporter
+DynamicUser=yes
+# Where /dev/nvidia0 is not world-accessible, install.sh adds its group in
+# humlab-gpu.service.d/group.conf.
+Restart=always
+RestartSec=30
+
+Nice=10
+CPUWeight=10
+MemoryMax=128M
+TasksMax=32
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
