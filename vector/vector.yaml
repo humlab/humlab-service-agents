@@ -2,6 +2,7 @@
 #
 #   journald (container stdout/stderr + host logs) -> OpenSearch logs-container-<host>_* / logs-syslog-<host>_*
 #   host_metrics (host + per-container cgroups)    -> Prometheus remote write
+#   humlab-agents hostinfo (OS, pending reboot)    -> Prometheus remote write
 #
 # install.sh renders this template to /etc/humlab-agents/vector/vector.yaml,
 # filling the @...@ placeholders with values from /etc/humlab-agents/agents.env (Vector no
@@ -66,6 +67,20 @@ sources:
   metrics_src_agent:
     type: internal_metrics
     scrape_interval_secs: 30
+
+  # Operating system and whether a reboot is pending (host_os_info,
+  # host_reboot_required*; see hostinfo in humlab_agents.py). Runs as
+  # humlab-vector and reads only world-readable files. Every minute, so the
+  # gauges never go stale in Prometheus (5 minutes).
+  metrics_src_hostinfo:
+    type: exec
+    mode: scheduled
+    scheduled:
+      exec_interval_secs: 60
+    command: ["/usr/bin/python3", "-I", "/usr/local/lib/humlab-agents/humlab_agents.py", "hostinfo"]
+    include_stderr: false
+    decoding:
+      codec: native_json
 
   # One line every 5 minutes, so that blackbox can tell a quiet server from one
   # whose logs stopped arriving ("Server stopped sending logs" fires after 30

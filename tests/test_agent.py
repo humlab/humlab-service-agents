@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import stat
 import sys
@@ -281,6 +282,121 @@ class Gpu(unittest.TestCase):
         self.assertNotIn("failure", text)
         self.assertEqual(err.getvalue().count("nvidia-smi fails"), 1)
         self.assertEqual(err.getvalue().count("works again"), 1)
+
+
+class HostInfo(unittest.TestCase):
+    """hostinfo against a made-up root filesystem."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name)
+        self.uname = lambda: SimpleNamespace(release=self.running, machine="x86_64")
+        self.running = "6.8.0-49-generic"
+        self.write("proc/stat", "cpu 1 2 3\nbtime 1000\n")
+
+    def write(self, rel, text="", mtime=None):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        if mtime:
+            os.utime(p, (mtime, mtime))
+
+    def kernel(self, release, mtime=500, boot=True):
+        (self.root / "lib/modules" / release).mkdir(parents=True)
+        self.write(f"boot/vmlinuz-{release}" if boot else f"lib/modules/{release}/vmlinuz", mtime=mtime)
+
+    def metrics(self, rpm_after=lambda boot: []):
+        out = {}
+        for e in ha.hostinfo_events(self.root, self.uname, rpm_after):
+            m = e["metric"]
+            out.setdefault(m["name"], []).append((m.get("tags", {}), m["gauge"]["value"]))
+        return out
+
+    def test_os_release(self):
+        self.write("etc/os-release", 'NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu\n'
+                                     'PRETTY_NAME="Ubuntu 24.04.1 LTS"\n# comment\n')
+        self.kernel(self.running)
+        m = self.metrics()
+        self.assertEqual(m["host_os_info"], [({"id": "ubuntu", "version_id": "24.04", "name": "Ubuntu 24.04.1 LTS",
+                                               "kernel": "6.8.0-49-generic", "arch": "x86_64"}, 1.0)])
+        self.assertEqual(m["host_reboot_required"], [({}, 0.0)])
+        self.assertNotIn("host_reboot_required_info", m)
+        self.assertNotIn("host_reboot_required_since_timestamp_seconds", m)
+
+    def test_os_release_fallback_and_unknown(self):
+        self.write("usr/lib/os-release", "NAME='Rocky Linux'\nVERSION='9.5 (Blue Onyx)'\nID=rocky\nVERSION_ID=9.5\n")
+        self.assertEqual(self.metrics()["host_os_info"][0][0]["name"], "Rocky Linux 9.5 (Blue Onyx)")
+        (self.root / "usr/lib/os-release").unlink()
+        tags = self.metrics()["host_os_info"][0][0]
+        self.assertEqual((tags["id"], tags["name"]), ("unknown", "unknown"))
+
+    def test_debian_flag_file(self):
+        self.kernel(self.running)
+        self.write("run/reboot-required", "*** System restart required ***\n", mtime=2000)
+        self.write("run/reboot-required.pkgs", "libc6\nlinux-base\nlibc6\n")
+        m = self.metrics()
+        self.assertEqual(m["host_reboot_required"], [({}, 1.0)])
+        self.assertEqual(m["host_reboot_required_info"], [({"reason": "packages", "packages": "libc6,linux-base"}, 1.0)])
+        self.assertEqual(m["host_reboot_required_since_timestamp_seconds"], [({}, 2000.0)])
+
+    def test_newer_kernel_installed(self):
+        self.kernel("6.8.0-9-generic", mtime=100)       # older: natural sort, not string sort
+        self.kernel(self.running, mtime=200)
+        self.assertEqual(self.metrics()["host_reboot_required"], [({}, 0.0)])
+        self.kernel("6.8.0-51-generic", mtime=3000)
+        m = self.metrics()
+        self.assertEqual(m["host_reboot_required_info"], [({"reason": "kernel", "packages": ""}, 1.0)])
+        self.assertEqual(m["host_reboot_required_since_timestamp_seconds"], [({}, 3000.0)])
+
+    def test_modules_dir_without_an_image_is_not_a_kernel(self):
+        self.kernel(self.running)
+        (self.root / "lib/modules/6.8.0-60-generic").mkdir()    # leftover dkms directory
+        self.assertEqual(self.metrics()["host_reboot_required"], [({}, 0.0)])
+
+    def test_running_kernel_removed(self):
+        self.running = "5.14.0-427.13.1.el9_4.x86_64"
+        self.kernel("5.14.0-503.14.1.el9_5.x86_64", mtime=4000, boot=False)   # RHEL keeps vmlinuz there
+        self.assertEqual(self.metrics()["host_reboot_required_info"][0][0]["reason"], "kernel")
+        self.running = "6.0.0"                                                # newer, but not installed
+        self.assertEqual(self.metrics()["host_reboot_required_info"][0][0]["reason"], "kernel")
+
+    def test_rpm_core_packages_after_boot(self):
+        self.kernel(self.running)
+        (self.root / "var/lib/rpm").mkdir(parents=True)
+        seen = []
+
+        def rpm_after(boot):
+            seen.append(boot)
+            return [("systemd", 1500.0), ("glibc", 1200.0)]
+        m = self.metrics(rpm_after)
+        self.assertEqual(seen, [1000.0])
+        self.assertEqual(m["host_reboot_required_info"], [({"reason": "packages", "packages": "glibc,systemd"}, 1.0)])
+        self.assertEqual(m["host_reboot_required_since_timestamp_seconds"], [({}, 1200.0)])
+        # Not asked on a dpkg system (rpm may be installed there too).
+        (self.root / "var/lib/dpkg").mkdir(parents=True)
+        seen.clear()
+        self.assertEqual(self.metrics(rpm_after)["host_reboot_required"], [({}, 0.0)])
+        self.assertEqual(seen, [])
+
+    def test_rpm_query_parsing(self):
+        out = "glibc 900\nsystemd 1500\npackage dbus-broker is not installed\n"
+        with mock.patch.object(ha.shutil, "which", return_value="/usr/bin/rpm"), \
+                mock.patch.object(ha.subprocess, "run", return_value=SimpleNamespace(stdout=out)):
+            self.assertEqual(ha.rpm_installed_after(1000.0), [("systemd", 1500.0)])
+
+    def test_labels_are_cleaned_and_capped(self):
+        self.write("etc/os-release", 'PRETTY_NAME="Evil\x1b[31m ' + "x" * 500 + '"\n')
+        name = self.metrics()["host_os_info"][0][0]["name"]
+        self.assertNotIn("\x1b", name)
+        self.assertEqual(len(name), ha.LABEL_MAX)
+
+    def test_command_prints_one_json_event_per_line(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ha.cmd_hostinfo(None), 0)
+        names = [json.loads(line)["metric"]["name"] for line in out.getvalue().splitlines()]
+        self.assertEqual(names[:2], ["host_os_info", "host_reboot_required"])
 
 
 if __name__ == "__main__":

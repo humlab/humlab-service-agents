@@ -517,3 +517,27 @@ tests:
               assert_eq!(.event.dataset, "humlab.heartbeat")
               assert_eq!(.throttle_skip, true)
               assert!(match(string!(.index_month), r'^[0-9]{4}\.[0-9]{2}$'))
+
+  # --- host metrics from `humlab-agents hostinfo` ---
+
+  - name: hostinfo_metrics_get_the_host_tag_and_keep_theirs
+    inputs:
+      - insert_at: metrics_shape
+        type: metric
+        metric:
+          name: host_reboot_required_info
+          kind: absolute
+          tags:
+            reason: packages
+            packages: "libc6,linux-base"
+          gauge:
+            value: 1.0
+    outputs:
+      - extract_from: metrics_shape
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.name, "host_reboot_required_info")
+              assert_eq!(.tags.host, "testhost")
+              assert_eq!(.tags.reason, "packages")
+              assert_eq!(.tags.packages, "libc6,linux-base")

@@ -8,6 +8,7 @@ Client side of the blackbox monitoring stack. One install per server sends:
 | Host logs (warnings and worse, plus sshd and authentication events) | OpenSearch, `logs-syslog-<server>_YYYY.MM` | Vector reads the journal |
 | Host metrics and per-container CPU/memory | Prometheus remote write | Vector `host_metrics` |
 | NVIDIA GPU load, VRAM, temperature, power (only where `nvidia-smi` works) | Prometheus remote write | `humlab-gpu.service`, scraped by Vector |
+| Operating system and version, kernel, whether a reboot is pending | Prometheus remote write | `humlab-agents hostinfo`, run by Vector every minute |
 | SBOM per container image, daily | Dependency-Track | Syft |
 
 Some log lines are never sent: kernel firewall drops (`[UFW BLOCK]`), container
@@ -46,6 +47,32 @@ users' accounts.
 | `humlab-discover.timer` (nightly, 23:30) | root | Register new services and unregister long-gone ones (next section). |
 | `humlab-sbom.timer` (daily) | root, dropping privileges | Saves each image as its owner (rootless Podman) or as root (Docker, rootful Podman), and runs Syft as the owner or as `humlab-sbom`. |
 | `humlab-gpu.service` (only with an NVIDIA GPU) | a dynamic user | Run `nvidia-smi` and serve the numbers on `127.0.0.1:9739`. The only agent that opens `/dev/nvidia*`; Vector keeps `PrivateDevices=yes`. |
+
+**Operating system and pending reboots.** Vector runs `humlab-agents hostinfo`
+every minute (an `exec` source in `vector/vector.yaml`), as `humlab-vector`
+inside its sandbox; it reads only world-readable files and needs no unit of
+its own. It sends:
+
+| Metric | Labels | |
+|---|---|---|
+| `host_os_info` | `id`, `version_id`, `name`, `kernel`, `arch` | 1. From `/etc/os-release` and `uname`. |
+| `host_reboot_required` | | 1 while a reboot is pending, else 0 |
+| `host_reboot_required_info` | `reason`, `packages` | 1 per reason (below) |
+| `host_reboot_required_since_timestamp_seconds` | | When the oldest reason arose |
+
+The reasons:
+
+- `packages`: on Debian and Ubuntu, `/run/reboot-required` exists (the
+  packages are those in `/run/reboot-required.pkgs`). On RPM systems (RHEL,
+  Rocky, Alma, Fedora), one of the packages `dnf needs-restarting -r` checks
+  (glibc, systemd, dbus, linux-firmware, microcode_ctl, openssl-libs, gnutls,
+  zlib) was installed after the last boot.
+- `kernel`: a newer kernel is installed than the one running, or the running
+  kernel's modules are gone. This works on every distribution, including
+  Debian without `update-notifier-common`.
+
+A GPU driver upgrade also needs a reboot. The dashboard counts it as a reason
+from `host_gpu_failure_info{reason="driver_mismatch"}` (next paragraph).
 
 **GPUs.** Wherever an NVIDIA driver is installed (`nvidia-smi` or the `nvidia`
 kernel module), install and update enable `humlab-gpu.service` and add

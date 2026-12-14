@@ -10,9 +10,11 @@
   humlab-agents render TPL ENV     Fill @NAME@ placeholders in TPL from ENV
   humlab-agents gpu-check          Exit 0 if nvidia-smi works here (install.sh)
   humlab-agents gpu-exporter       Serve NVIDIA GPU metrics on 127.0.0.1 for Vector
+  humlab-agents hostinfo           Print OS and pending-reboot metrics for Vector
 
 Runs as root (from install.sh or systemd), except gpu-exporter, which runs as
-an unprivileged dynamic user in humlab-gpu.service. Talks to a rootless Podman only as
+an unprivileged dynamic user in humlab-gpu.service, and hostinfo, which Vector
+runs as humlab-vector. Talks to a rootless Podman only as
 the user who owns it, and runs syft unprivileged. Standard library only.
 """
 
@@ -1408,6 +1410,158 @@ def cmd_gpu_exporter(args) -> int:
     return 0
 
 
+# --- Operating system and pending reboot -------------------------------------
+#
+# Vector runs `humlab-agents hostinfo` every minute (exec source in vector.yaml),
+# as humlab-vector, inside its sandbox. Everything it reads is world-readable.
+# It prints Vector metric events (native JSON, one per line):
+#
+#   host_os_info                      {id, version_id, name, kernel, arch} 1
+#   host_reboot_required              1 when a reboot is pending, else 0
+#   host_reboot_required_info         {reason, packages} 1 per reason:
+#       packages  /run/reboot-required (Debian, Ubuntu), or on RPM systems core
+#                 packages (glibc, systemd, ...) installed after boot
+#       kernel    a newer kernel is installed, or the running one was removed
+#   host_reboot_required_since_timestamp_seconds  when the oldest reason arose
+
+# Packages that only take effect after a reboot, as dnf's needs-restarting -r
+# lists them. The kernel itself is found from the installed kernels instead.
+RPM_REBOOT_PACKAGES = ("glibc", "systemd", "dbus", "dbus-broker", "dbus-daemon", "linux-firmware",
+                       "microcode_ctl", "openssl-libs", "gnutls", "zlib")
+LABEL_MAX = 200
+
+
+def os_release(root: Path) -> dict:
+    for p in ("etc/os-release", "usr/lib/os-release"):
+        try:
+            text = (root / p).read_text(errors="replace")
+        except OSError:
+            continue
+        out = {}
+        for line in text.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and re.fullmatch(r"[A-Z_]+", key.strip()):
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                out[key.strip()] = value
+        return out
+    return {}
+
+
+def version_key(v: str) -> list:
+    """Natural sort: 6.8.0-51-generic after 6.8.0-9-generic."""
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"(\d+)", v) if p]
+
+
+def installed_kernels(root: Path) -> dict:
+    """Kernel release -> when it was installed (mtime), for kernels that have an image."""
+    found = {}
+    for mod_dir in ("lib/modules", "usr/lib/modules"):
+        try:
+            entries = list((root / mod_dir).iterdir())
+        except OSError:
+            continue
+        for d in entries:
+            for image in (root / "boot" / f"vmlinuz-{d.name}", d / "vmlinuz"):
+                try:
+                    found.setdefault(d.name, image.stat().st_mtime)
+                    break
+                except OSError:
+                    pass
+    return found
+
+
+def boot_time(root: Path) -> float:
+    try:
+        for line in (root / "proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def rpm_installed_after(boot: float) -> list:
+    """(name, install time) of RPM_REBOOT_PACKAGES installed after boot. Empty without rpm."""
+    exe = shutil.which("rpm", path=SAFE_PATH)
+    if not exe or not boot:
+        return []
+    try:
+        out = subprocess.run([exe, "-q", "--qf", "%{NAME} %{INSTALLTIME}\n", *RPM_REBOOT_PACKAGES],
+                             capture_output=True, text=True, timeout=20, env={"PATH": SAFE_PATH}).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    newer = []
+    for line in out.splitlines():   # "package zlib is not installed" lines do not match
+        m = re.fullmatch(r"(\S+) (\d+)", line.strip())
+        if m and int(m.group(2)) > boot:
+            newer.append((m.group(1), float(m.group(2))))
+    return newer
+
+
+def reboot_reasons(root: Path, kernel: str, rpm_after=rpm_installed_after) -> list:
+    """[(reason, packages, since)] for every reason a reboot is pending."""
+    reasons = []
+    flag = root / "run/reboot-required"
+    try:
+        since = flag.stat().st_mtime
+    except OSError:
+        since = None
+    if since is not None:
+        try:
+            pkgs = (root / "run/reboot-required.pkgs").read_text(errors="replace").split()
+        except OSError:
+            pkgs = []
+        reasons.append(("packages", list(dict.fromkeys(pkgs)), since))
+    elif (root / "var/lib/rpm").is_dir() and not (root / "var/lib/dpkg").is_dir():
+        newer = rpm_after(boot_time(root))
+        if newer:
+            reasons.append(("packages", sorted({n for n, _ in newer}), min(t for _, t in newer)))
+
+    kernels = installed_kernels(root)
+    if kernels:
+        newest = max(kernels, key=version_key)
+        if kernel not in kernels and not (root / "lib/modules" / kernel).is_dir() \
+                and not (root / "usr/lib/modules" / kernel).is_dir():
+            # The running kernel's modules are gone (removed after an upgrade).
+            reasons.append(("kernel", [], kernels[newest]))
+        elif version_key(newest) > version_key(kernel):
+            reasons.append(("kernel", [], kernels[newest]))
+    return reasons
+
+
+def hostinfo_events(root: Path = Path("/"), uname=os.uname, rpm_after=rpm_installed_after) -> list:
+    def label(v: str) -> str:
+        return CONTROL_CHARS.sub("", v)[:LABEL_MAX]
+
+    def gauge(name: str, value: float, tags: dict = None) -> dict:
+        m = {"name": name, "kind": "absolute", "gauge": {"value": float(value)}}
+        if tags:
+            m["tags"] = {k: label(v) for k, v in tags.items()}
+        return {"metric": m}
+
+    u = uname()
+    osr = os_release(root)
+    name = osr.get("PRETTY_NAME") or " ".join(x for x in (osr.get("NAME", ""), osr.get("VERSION", "")) if x)
+    events = [gauge("host_os_info", 1, {
+        "id": osr.get("ID", "unknown"), "version_id": osr.get("VERSION_ID", ""),
+        "name": name or "unknown", "kernel": u.release, "arch": u.machine})]
+    reasons = reboot_reasons(root, u.release, rpm_after)
+    events.append(gauge("host_reboot_required", 1 if reasons else 0))
+    for reason, pkgs, _ in reasons:
+        events.append(gauge("host_reboot_required_info", 1, {"reason": reason, "packages": ",".join(pkgs)}))
+    if reasons:
+        events.append(gauge("host_reboot_required_since_timestamp_seconds", min(s for *_, s in reasons)))
+    return events
+
+
+def cmd_hostinfo(args) -> int:
+    for e in hostinfo_events():
+        print(json.dumps(e, separators=(",", ":")))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="humlab-agents", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1434,6 +1588,8 @@ def main() -> int:
     sub.add_parser("gpu-check", help="exit 0 if nvidia-smi works here").set_defaults(func=cmd_gpu_check)
     sub.add_parser("gpu-exporter", help="serve NVIDIA GPU metrics on 127.0.0.1 for Vector").set_defaults(
         func=cmd_gpu_exporter)
+    sub.add_parser("hostinfo", help="print OS and pending-reboot metrics for Vector").set_defaults(
+        func=cmd_hostinfo)
     args = parser.parse_args()
     return args.func(args)
 
