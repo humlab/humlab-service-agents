@@ -129,6 +129,9 @@ Check the configuration and the connection to the backup server:
 Test-restore a random sample of each section's backups (the same test that follows every backup):
 `./backup.py --config /path/to/config.json test-restore`
 
+Fill in the status file from the backups on the server (see [Backup history](#backup-history)):
+`./backup.py --config /path/to/config.json sync-status`
+
 ## Checking the configuration
 `backup.py check` (or `validate`) reads `config.json`, reports everything wrong with it at once, and runs nothing. Worth doing after an upgrade or any hand edit, since most of what it catches would otherwise surface as a failed backup at 02:00.
 
@@ -147,6 +150,14 @@ It reaches the server exactly the way duplicity does - same URL, same `ssh_confi
 An unknown host key is an error rather than a prompt: duplicity asks yes/no on the terminal for one, and the systemd timer has no terminal to answer it, so an unseeded `known_hosts` means backups hang the first time they run.
 
 Exits `1` if there are errors, `0` if there are only warnings; `--strict` makes warnings fatal too.
+
+## Backup history
+The status file is Humbackup's memory of when each section was last backed up, in full and at all; the schedule and `status` are worked out from it. Where it has no history for a section - after an upgrade from 1.x, which kept none, after the file was lost, or on a reinstalled server backing up to the same place - the history is read from the backup server instead: duplicity's own listing of the backups there (`collection-status`). The newest chain's first set is the last full backup, its last set the last backup. Duplicity stamps each set when that backup started, and lists only backups that finished.
+
+- A backup run does this by itself for every section without history, before it decides what is due. Without it, a section backed up for years would get a needless full backup the first night after an upgrade.
+- `sync-status` does it on demand, without backing anything up, so `status` (and monitoring that reads the status file) shows the real history at once. It reads every section, or the one `--section` names (`--section` goes before the command), and only ever moves a time forward, so it is safe to run at any time. It needs the run lock, so it refuses while a backup runs, and exits `1` if the server could not be read for some section.
+
+A section whose history came from the server is marked `history_from_server` in the status file.
 
 ## Restore test
 A backup that cannot be restored is worse than none, because it is trusted. So every backup run ends by restoring one small random sample of each section it backed up and comparing it with the disk.

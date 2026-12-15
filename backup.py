@@ -814,6 +814,62 @@ def backup_chains(target, options, workdir, logger, env, deadline):
 	return chains, None
 
 
+HISTORY_TIMEOUT_MINUTES = 10
+
+
+def server_history(section_name, config, logger, env):
+	"""(last_full, last_backup, error) of a section's backups on the server.
+
+	Both come from duplicity's own listing (backup_chains), so they exist for
+	every backup on the server, including those made before the status file
+	recorded anything (1.x kept none) or by an installation since replaced.
+	The newest chain's first set is its full backup and its last set the
+	newest backup. (None, None, None) when the server has no backups of it.
+	"""
+	target = backup_target(config.get("backup_server_user"), config.get("backup_server_address"), section_name)
+	options = build_common_options(config, for_backup=False)
+	workdir = tempfile.mkdtemp(prefix="humbackup-history-")
+	try:
+		chains, error = backup_chains(target, options, workdir, logger, env,
+			time.monotonic() + HISTORY_TIMEOUT_MINUTES * 60)
+	except CommandTimedOut as exc:
+		return None, None, "listing the backups on the server did not finish in time: " + str(exc)
+	finally:
+		shutil.rmtree(workdir, ignore_errors=True)
+	if error:
+		return None, None, error
+	if not chains:
+		return None, None, None
+	return chains[-1][0], chains[-1][-1], None
+
+
+def adopt_server_history(section_name, section_state, config, logger, env):
+	"""Move the status file's last_full, last_backup and last_incremental
+	forward to what is on the server, never back. Returns (outcome, message),
+	outcome being "updated", "current", "empty" (nothing on the server) or
+	"error"."""
+	last_full, last_backup, error = server_history(section_name, config, logger, env)
+	if error:
+		return "error", error
+	if last_backup is None:
+		return "empty", "the server has no backups of this section"
+	changed = []
+	newer = [("last_full", last_full), ("last_backup", last_backup)]
+	if last_backup != last_full:
+		newer.append(("last_incremental", last_backup))
+	for key, value in newer:
+		known = parse_iso(section_state.get(key))
+		if known is None or known < value:
+			section_state[key] = to_iso(value)
+			changed.append(key + " " + to_iso(value))
+	if not changed:
+		return "current", "the status file already has the newest backup (" + to_iso(last_backup) + ")"
+	# Every set duplicity lists in a chain finished.
+	section_state.setdefault("last_result", "success")
+	section_state["history_from_server"] = to_iso(utc_now())
+	return "updated", "taken from the server: " + ", ".join(changed)
+
+
 def restore_test_section(section, config, logger, env):
 	"""Restore one random sample of `section`'s backups and compare it with the disk.
 
@@ -1135,6 +1191,15 @@ def run_backup(args, config, logger):
 			raise ValueError("Unsupported section type " + str(section_type))
 
 		section_state = state["sections"].setdefault(section_name, {})
+		if not section_state.get("last_backup") and not TESTMODE:
+			# No history here (a 1.x upgrade, a lost status file, a reinstalled
+			# server): ask the server before deciding, or a section backed up
+			# for years would get a needless full backup tonight.
+			outcome, message = adopt_server_history(section_name, section_state, config, logger, env)
+			if outcome == "error":
+				logger.warning("Could not read the backup history of %s from the server: %s", section_name, message)
+			else:
+				logger.info("Backup history of %s: %s", section_name, message)
 		last_full = parse_iso(section_state.get("last_full"))
 		last_incremental = parse_iso(section_state.get("last_incremental"))
 		last_backup = parse_iso(section_state.get("last_backup"))
@@ -1432,6 +1497,54 @@ def run_test_restore(args, config, logger):
 			result, _ = run_restore_test(section, config, logger, env, state)
 			if result == "error":
 				failed = True
+		write_state(status_file, state)
+	finally:
+		lock.release()
+
+	if failed:
+		sys.exit(1)
+
+
+def run_sync_status(args, config, logger):
+	"""Fill in the status file from the backups on the server, without backing
+	anything up: for a status file that lacks them (after an upgrade from 1.x,
+	or a reinstall), so that `status` and monitoring show the real history at
+	once. Times only ever move forward."""
+	validate_config(config, logger)
+	sections = config.get("sections", [])
+	if args.section:
+		sections = [section for section in sections if section.get("name") == args.section]
+		if not sections:
+			logger.error("Section not found: %s", args.section)
+			sys.exit(1)
+
+	lock_file = config.get("lock_file") or DEFAULT_LOCK_FILE
+	lock = BackupLock(lock_file)
+	try:
+		lock.acquire()
+	except LockHeld as held:
+		logger.error("A backup run is in progress (%s); it reads the history itself where it is missing.",
+			describe_holder(held.holder, held.age_seconds))
+		sys.exit(1)
+	except LockUnavailable as exc:
+		logger.error("Unable to use the run lock file %s: %s", lock_file, exc)
+		sys.exit(1)
+
+	failed = False
+	try:
+		check_duplicity(logger, config)
+		status_file = config.get("status_file", "/var/lib/humbackup/status.json")
+		state = read_state(status_file, logger)
+		state.setdefault("sections", {})
+		env = build_env(config)
+		for section in sections:
+			name = section.get("name")
+			outcome, message = adopt_server_history(name, state["sections"].setdefault(name, {}), config, logger, env)
+			if outcome == "error":
+				failed = True
+				logger.error("%s: %s", name, message)
+			else:
+				logger.info("%s: %s", name, message)
 		write_state(status_file, state)
 	finally:
 		lock.release()
@@ -2128,6 +2241,8 @@ Pass --config to work on a file somewhere else:
 
 	subparsers.add_parser("test-restore", help="Restore a random sample of each section's backups and compare it with the disk")
 
+	subparsers.add_parser("sync-status", help="Fill in the status file from the backups on the server (after an upgrade or reinstall)")
+
 	cleanup_parser = subparsers.add_parser("cleanup", help="Remove old backups according to retention policies")
 	cleanup_parser.set_defaults()
 
@@ -2193,6 +2308,9 @@ def main():
 		return
 	if args.command == "cleanup":
 		run_cleanup(args, config, logger)
+		return
+	if args.command == "sync-status":
+		run_sync_status(args, config, logger)
 		return
 	if args.command == "test-restore":
 		run_test_restore(args, config, logger)
