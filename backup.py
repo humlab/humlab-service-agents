@@ -39,7 +39,7 @@ from util import (
 	write_state,
 )
 
-VERSION = "4.4.0"
+VERSION = "4.4.1"
 TESTMODE = False
 
 os.environ['TMPDIR'] = "/data/duplicity-cache"
