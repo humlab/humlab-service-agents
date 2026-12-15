@@ -23,6 +23,11 @@
     "expected_run_interval": "1d",
     "missed_backup_grace": "2d"
   },
+  "restore_test": {
+    "enabled": true,
+    "max_volumes_per_set": 2,
+    "timeout_minutes": 120
+  },
   "full_backups_to_keep": 2,
   "remove_older_than": "1y",
   "email": {

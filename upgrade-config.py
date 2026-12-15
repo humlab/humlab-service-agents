@@ -136,6 +136,8 @@ def migrate(config):
            "added log_file = %s (rotates at 10MB, keeps 10)" % DEFAULT_LOG_FILE)
     ensure("run_log_retention", 30, "added run_log_retention = 30")
     ensure("lock_stuck_after", "1d", "added lock_stuck_after = 1d")
+    ensure("restore_test", {"enabled": True, "max_volumes_per_set": 2, "timeout_minutes": 120},
+           "added restore_test (each backup is now followed by a test restore of a small random sample)")
 
     lock_file = config.get("lock_file")
     if is_legacy_lock_path(lock_file):

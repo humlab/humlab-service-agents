@@ -7,7 +7,9 @@
 
 import argparse
 import calendar
+import filecmp
 import os
+import random
 import re
 import shlex
 import shutil
@@ -15,9 +17,11 @@ import signal
 import socket
 import stat
 import sys
+import tempfile
+import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from subprocess import run, Popen, PIPE
+from subprocess import run, Popen, PIPE, TimeoutExpired
 import threading
 from urllib.parse import urlparse
 
@@ -359,7 +363,31 @@ def duration_for_duplicity(value):
 	return None
 
 
-def run_cmd(cmd, logger, env=None, shell=False):
+class CommandTimedOut(Exception):
+	"""A command ran past its timeout and was killed with its process group."""
+
+
+def kill_process_group(process, grace=30):
+	"""Stop `process` and everything it spawned (ssh, gpg): SIGTERM first, then
+	SIGKILL if it is still there after `grace` seconds."""
+	for sig in (signal.SIGTERM, signal.SIGKILL):
+		try:
+			os.killpg(os.getpgid(process.pid), sig)
+		except OSError:
+			try:
+				process.kill()
+			except OSError:
+				pass
+		try:
+			process.wait(timeout=grace)
+			return
+		except TimeoutExpired:
+			continue
+
+
+def run_cmd(cmd, logger, env=None, shell=False, timeout=None):
+	"""Run `cmd`, logging its output. With `timeout` (seconds), a command still
+	running after that long is killed and CommandTimedOut raised."""
 	if isinstance(cmd, list):
 		log_cmd = " ".join(cmd)
 	else:
@@ -405,7 +433,13 @@ def run_cmd(cmd, logger, env=None, shell=False):
 	stderr_thread.start()
 
 	try:
-		return_code = process.wait()
+		try:
+			return_code = process.wait(timeout=timeout)
+		except TimeoutExpired:
+			kill_process_group(process)
+			stdout_thread.join(5)
+			stderr_thread.join(5)
+			raise CommandTimedOut(redact(log_cmd))
 	finally:
 		_CURRENT_CHILD = None
 	stdout_thread.join()
@@ -415,9 +449,12 @@ def run_cmd(cmd, logger, env=None, shell=False):
 
 
 def build_common_options(config, for_backup):
-	options = []
+	# Restores share the backup's archive dir. Without it duplicity falls back to
+	# ~/.cache/duplicity and downloads the chain's manifests and signature files
+	# again before restoring anything, which can be several GB for a large section.
+	options = ["--archive-dir=/data/duplicity-cache"]
 	if for_backup:
-		options += ["--exclude-other-filesystems", "--volsize", "1000", "--archive-dir=/data/duplicity-cache"]
+		options += ["--exclude-other-filesystems", "--volsize", "1000"]
 	else:
 		options += ["--volsize", "100", "--gpg-options=--compress-level=1"]
 
@@ -525,6 +562,440 @@ def find_section(config, name):
 	return None
 
 
+# ---------------------------------------------------------------------------
+# Restore test
+#
+# After a backup, one small random piece of each section is restored and
+# compared with the disk. The sample is picked from the live filesystem, not
+# from the backup's file list, so a file that should be in the backup but is
+# not shows up as a failure - the gap a dedicated test file can never reveal.
+# ---------------------------------------------------------------------------
+
+DEFAULT_RESTORE_TEST_MAX_VOLUMES = 2
+# Time one section's restore test may take, all duplicity calls together,
+# before it is stopped and reported as failed. Without a limit a server that
+# hangs would hold the run lock, and with it every later backup, forever.
+DEFAULT_RESTORE_TEST_TIMEOUT_MINUTES = 120
+# Random walks to try before giving up on finding a usable sample.
+RESTORE_TEST_ATTEMPTS = 10
+# Size limit for a sample when duplicity does not say which volumes a restore
+# needs (older versions print no "Required volumes" list on --dry-run).
+RESTORE_TEST_FALLBACK_MAX_BYTES = 100 * 1024 * 1024
+# How often a run tests an older chain instead of the latest backup. The
+# latest backup changes every night; old chains never change, so testing one
+# about once a week is plenty, and it reads volumes no other test reaches.
+RESTORE_TEST_OLDER_CHAIN_PROBABILITY = 1.0 / 7
+
+# Duplicity exit codes (log.ErrorCode).
+DUPLICITY_PATH_NOT_FOUND = 19
+DUPLICITY_HASH_MISMATCH = 21
+
+_REQUIRED_VOLUME = re.compile(r"^\s*(duplicity-\S+?)\.vol\d+\.difftar", re.MULTILINE)
+# One backup set in collection-status's machine-readable log: " full 20261014T140058Z 11 noenc".
+_COLLECTION_SET = re.compile(r"^\s+(?:full|inc)\s+(\d{8}T\d{6}Z)\s")
+# The line a dump ends with when it finished: pg_dump and pg_dumpall write
+# "-- PostgreSQL database [cluster] dump complete", mysqldump writes
+# "-- Dump completed on <date>".
+_DUMP_COMPLETE = re.compile(r"^--.*dump complete", re.IGNORECASE | re.MULTILINE)
+
+
+def valid_positive_int(value):
+	return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def restore_test_settings(config):
+	"""(enabled, max_volumes_per_set, timeout_minutes). On unless explicitly
+	switched off."""
+	settings = config.get("restore_test")
+	if not isinstance(settings, dict):
+		settings = {}
+	max_volumes = settings.get("max_volumes_per_set", DEFAULT_RESTORE_TEST_MAX_VOLUMES)
+	if not valid_positive_int(max_volumes):
+		max_volumes = DEFAULT_RESTORE_TEST_MAX_VOLUMES
+	timeout_minutes = settings.get("timeout_minutes", DEFAULT_RESTORE_TEST_TIMEOUT_MINUTES)
+	if not valid_positive_int(timeout_minutes):
+		timeout_minutes = DEFAULT_RESTORE_TEST_TIMEOUT_MINUTES
+	return settings.get("enabled", True) is not False, max_volumes, timeout_minutes
+
+
+def run_captured(cmd, logger, env, deadline):
+	"""Run `cmd` and return (returncode, stdout, stderr), killing it with its
+	process group if it is still running at `deadline` (time.monotonic())."""
+	logger.debug("Command: %s", redact(" ".join(cmd)))
+	global _CURRENT_CHILD
+	process = Popen(cmd, stdout=PIPE, stderr=PIPE, text=True, env=env, start_new_session=True)
+	_CURRENT_CHILD = process
+	try:
+		try:
+			out, err = process.communicate(timeout=seconds_left(deadline, cmd))
+		except TimeoutExpired:
+			kill_process_group(process)
+			raise CommandTimedOut(redact(" ".join(cmd)))
+	finally:
+		_CURRENT_CHILD = None
+	return process.returncode, out, err
+
+
+def seconds_left(deadline, cmd):
+	left = deadline - time.monotonic()
+	if left <= 0:
+		raise CommandTimedOut(redact(" ".join(cmd)))
+	return left
+
+
+def has_selection_filters(config):
+	"""Whether duplicity_options narrows the backup with --include/--exclude rules.
+
+	The restore test does not reimplement duplicity's filter rules, so with
+	these in place a file missing from the backup may have been left out on
+	purpose.
+	"""
+	extra = config.get("duplicity_options")
+	if isinstance(extra, list):
+		tokens = [str(token) for token in extra]
+	elif isinstance(extra, str):
+		tokens = shlex.split(extra)
+	else:
+		tokens = []
+	return any(token.startswith(("--exclude", "--include")) and not token.startswith("--exclude-other-filesystems")
+		for token in tokens)
+
+
+def section_source(section):
+	if section.get("type") == "database":
+		return section.get("db_dump_location")
+	return section.get("path")
+
+
+def pick_restore_sample(root, cutoff, rng):
+	"""Walk from `root` to a random file that must be in the backup being tested.
+
+	A file qualifies if it is a regular file on the section's own filesystem
+	(backups run with --exclude-other-filesystems) and its ctime is before
+	`cutoff`, the time of that backup. Such a file is in it with exactly the
+	content it has now. ctime, not mtime: mtime can be set backwards, so a
+	tarball unpacked this morning carries 2019 mtimes without having been in
+	last night's backup.
+
+	Each step picks uniformly among the subdirectories and qualifying files, so
+	no full scan of the tree is needed. Returns (directory, qualifying files in
+	it, whether it has subdirectories, chosen file), or None on a dead end.
+	"""
+	root_dev = os.lstat(root).st_dev
+	path = root
+	while True:
+		dirs = []
+		files = []
+		try:
+			with os.scandir(path) as entries:
+				for entry in entries:
+					try:
+						st = entry.stat(follow_symlinks=False)
+					except OSError:
+						continue
+					if st.st_dev != root_dev:
+						continue
+					if stat.S_ISDIR(st.st_mode):
+						dirs.append(entry.path)
+					elif stat.S_ISREG(st.st_mode) and st.st_ctime < cutoff:
+						files.append(entry.path)
+		except OSError:
+			return None
+		if not dirs and not files:
+			return None
+		index = rng.randrange(len(dirs) + len(files))
+		if index >= len(dirs):
+			return path, files, bool(dirs), files[index - len(dirs)]
+		path = dirs[index]
+
+
+def required_volumes(output):
+	"""Volume count per backup set from `restore --dry-run` output, or None if
+	this duplicity does not list them."""
+	if "Required volumes to restore" not in output:
+		return None
+	per_set = {}
+	for set_name in _REQUIRED_VOLUME.findall(output):
+		per_set[set_name] = per_set.get(set_name, 0) + 1
+	return per_set
+
+
+def unchanged_since(path, cutoff):
+	try:
+		st = os.lstat(path)
+	except OSError:
+		return False
+	return stat.S_ISREG(st.st_mode) and st.st_ctime < cutoff
+
+
+def changed_directory(path, root, cutoff):
+	"""The first directory from `path` up to (not including) `root` whose ctime
+	is not before `cutoff`, or None.
+
+	Renaming or moving a directory changes its own ctime but not the ctime of
+	anything inside it. So a file can look unchanged since a backup and still
+	be at a path that did not exist then. A directory changed since the backup
+	means that may have happened (or merely that an entry was added).
+	"""
+	directory = path if os.path.isdir(path) else os.path.dirname(path)
+	root = os.path.normpath(root)
+	while True:
+		directory = os.path.normpath(directory)
+		if directory == root or not directory.startswith(root + os.sep):
+			return None
+		if not unchanged_dir_since(directory, cutoff):
+			return directory
+		directory = os.path.dirname(directory)
+
+
+def unchanged_dir_since(path, cutoff):
+	try:
+		st = os.lstat(path)
+	except OSError:
+		return False
+	return stat.S_ISDIR(st.st_mode) and st.st_ctime < cutoff
+
+
+def dump_is_complete(path):
+	try:
+		with open(path, "rb") as dump:
+			dump.seek(0, os.SEEK_END)
+			dump.seek(max(0, dump.tell() - 4096))
+			tail = dump.read().decode("utf-8", "replace")
+	except OSError:
+		return False
+	return bool(_DUMP_COMPLETE.search(tail))
+
+
+def backup_chains(target, options, workdir, logger, env, deadline):
+	"""The backup chains on the server, oldest first, as lists of set times.
+
+	A set's time is when duplicity started that backup, before it read any
+	file, which is exactly the cutoff the restore test needs. Taking it from
+	duplicity rather than recording it ourselves means it exists for every
+	backup on the server and nothing but a real backup can change it.
+
+	Parsed from collection-status's machine-readable log, not its printed
+	output, whose dates are local time in the locale's format. An interrupted
+	backup is never part of a chain - duplicity counts it separately - so every
+	set listed here finished. Returns (chains, error).
+	"""
+	log_path = os.path.join(workdir, "collection-status.log")
+	cmd = ["duplicity", "collection-status"] + options + ["--log-file=" + log_path, target]
+	returncode, stdout, stderr = run_captured(cmd, logger, env, deadline)
+	if returncode != 0:
+		return None, ("duplicity could not list the backups on the server (exit code " + str(returncode) + ")\n"
+			+ last_lines(redact_secrets(stderr or stdout)))
+	try:
+		with open(log_path) as handle:
+			lines = handle.read().splitlines()
+	except OSError as exc:
+		return None, "duplicity listed the backups but wrote no machine-readable status: " + str(exc)
+
+	chains = []
+	in_status = False
+	for line in lines:
+		if line.startswith("INFO 3"):  # log.InfoCode.collection_status
+			in_status = True
+			chains = []
+			continue
+		if not in_status:
+			continue
+		if line.startswith("chain-"):  # "chain-complete" or "chain-no-sig N"
+			chains.append([])
+		elif line.startswith("incomplete-sets-num"):
+			in_status = False
+		else:
+			match = _COLLECTION_SET.match(line)
+			if match and chains:
+				chains[-1].append(datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc))
+	chains = [sorted(chain) for chain in chains if chain]
+	chains.sort(key=lambda chain: chain[-1])
+	return chains, None
+
+
+def restore_test_section(section, config, logger, env):
+	"""Restore one random sample of `section`'s backups and compare it with the disk.
+
+	The sample comes from the latest backup, except that now and then it comes
+	from the last backup of an older chain instead. Only backups duplicity
+	lists are tried, so a server too young to have an older chain simply tests
+	the latest one. Returns (result, message), result being "ok", "warning" or
+	"error".
+	"""
+	name = section.get("name")
+	root = section_source(section)
+	if not root or not os.path.isdir(root):
+		return "error", str(root) + " does not exist, so nothing can be compared"
+	target = backup_target(config.get("backup_server_user"), config.get("backup_server_address"), name)
+	options = build_common_options(config, for_backup=False)
+	rng = random.SystemRandom()
+	_, _, timeout_minutes = restore_test_settings(config)
+	deadline = time.monotonic() + timeout_minutes * 60
+	workdir = tempfile.mkdtemp(prefix="humbackup-restore-test-")
+	try:
+		chains, error = backup_chains(target, options, workdir, logger, env, deadline)
+		if error:
+			return "error", error
+		if not chains:
+			return "error", "duplicity found no backups of this section on the server"
+
+		latest = chains[-1][-1]
+		points = [latest]
+		if len(chains) > 1 and rng.random() < RESTORE_TEST_OLDER_CHAIN_PROBABILITY:
+			points.insert(0, rng.choice(chains[:-1])[-1])
+		for point in points:
+			result = find_and_restore_sample(section, root, point, point == latest, rng, target, options, workdir, config, logger, env, deadline)
+			if result is not None:
+				return result
+			if point != latest:
+				# Nothing on disk is old enough to have been in that backup, for
+				# instance on a server whose data was copied in recently. That says
+				# nothing about the backup, so test the latest one instead.
+				logger.info("Restore test: nothing in %s has been unchanged since the backup of %s; testing the latest backup instead",
+					root, to_iso(point))
+		return "warning", ("no file unchanged since the latest backup and cheap enough to restore was found in "
+			+ root + " after " + str(RESTORE_TEST_ATTEMPTS) + " attempts")
+	except CommandTimedOut as exc:
+		return "error", ("the restore test did not finish within " + str(timeout_minutes) + " minutes (restore_test.timeout_minutes), "
+			+ "so it was stopped while running: " + str(exc) + "\n"
+			+ "The backup server or the connection to it may be hanging. If the server is just slow, raise the timeout.")
+	finally:
+		shutil.rmtree(workdir, ignore_errors=True)
+
+
+def find_and_restore_sample(section, root, point, is_latest, rng, target, options, workdir, config, logger, env, deadline):
+	"""Find a sample that can be checked against the backup at `point` and
+	restore it. Returns (result, message), or None if no sample was found."""
+	_, max_volumes, _ = restore_test_settings(config)
+	cutoff = point.timestamp()
+	if not is_latest:
+		# Epoch seconds: the --time format every duplicity version accepts.
+		options = options + ["--time", str(int(cutoff))]
+	label = ("the latest backup (" if is_latest else "the older backup chain ending ") + to_iso(point) + (")" if is_latest else "")
+
+	for _ in range(RESTORE_TEST_ATTEMPTS):
+		sample = pick_restore_sample(root, cutoff, rng)
+		if not sample:
+			continue
+		directory, files, has_subdirs, chosen = sample
+		# A whole leaf directory checks many files for about the cost of one,
+		# since they are usually in the same volume. The section root is never
+		# a candidate: that would be a full restore.
+		candidates = []
+		if not has_subdirs and directory != root:
+			candidates.append((directory, files))
+		candidates.append((chosen, [chosen]))
+
+		for path, expected in candidates:
+			rel = os.path.relpath(path, root)
+			# --dry-run lists the volumes a restore would download without
+			# downloading any, so an expensive sample is rejected for free.
+			dry_cmd = ["duplicity", "restore", "--dry-run"] + options + ["-r", rel, target, os.path.join(workdir, "dry-run")]
+			dry_rc, dry_out, dry_err = run_captured(dry_cmd, logger, env, deadline)
+			if dry_rc != 0:
+				return "error", ("duplicity could not plan a restore of " + rel + " from " + label + " (exit code " + str(dry_rc) + ")\n"
+					+ last_lines(redact_secrets(dry_err or dry_out)))
+			volumes = required_volumes(dry_out + dry_err)
+			if volumes is None:
+				if path == directory or os.path.getsize(chosen) > RESTORE_TEST_FALLBACK_MAX_BYTES:
+					continue
+			elif volumes and max(volumes.values()) > max_volumes:
+				logger.info("Restore test: %s needs %d volumes from one backup set, more than max_volumes_per_set (%d); trying another sample",
+					rel, max(volumes.values()), max_volumes)
+				continue
+			# A fresh destination each time: duplicity will not restore over an
+			# existing one, and an inconclusive restore leaves its files behind.
+			dest = os.path.join(tempfile.mkdtemp(prefix="restored-", dir=workdir), "restored")
+			result = restore_and_compare(section, root, path, rel, expected, cutoff, label, target, options, dest, config, logger, env, deadline)
+			if result is not None:
+				return result
+			# Inconclusive. The file-only candidate is in the same directory, so
+			# it would be too: start over with a new sample.
+			break
+
+	return None
+
+
+def restore_and_compare(section, root, path, rel, expected, cutoff, label, target, options, dest, config, logger, env, deadline):
+	"""Restore `rel` from the backup and compare it with the disk. Returns
+	(result, message), or None if the outcome says nothing about the backup."""
+	is_dir = os.path.isdir(path)
+	missing_level = "warning" if has_selection_filters(config) else "error"
+	missing_hint = " (duplicity_options has --include/--exclude rules, which may explain it)" if missing_level == "warning" else ""
+
+	logger.info("Restore test: restoring %s %s from %s", "directory" if is_dir else "file", rel, label)
+	restore_cmd = ["duplicity", "restore"] + options + ["-r", rel, target, dest]
+	rc, out, err = run_cmd(restore_cmd, logger, env=env, timeout=seconds_left(deadline, restore_cmd))
+	if rc == DUPLICITY_PATH_NOT_FOUND:
+		changed = changed_directory(path, root, cutoff)
+		if changed:
+			# The file is unchanged, but its directory or one above it is not, so
+			# it may simply have been moved or renamed there since the backup.
+			logger.info("Restore test: %s is not in %s, but %s has changed since, so it may have been moved or renamed there after the backup; trying another sample",
+				rel, label, os.path.relpath(changed, root))
+			return None
+		return missing_level, (rel + " has not changed since before " + label + " was made, but it is not in it" + missing_hint)
+	if rc == DUPLICITY_HASH_MISMATCH:
+		return "error", ("restoring " + rel + " from " + label + " failed: a backup volume does not match the hash in its manifest, so the backup on the server is damaged\n"
+			+ last_lines(err or out))
+	if rc != 0:
+		return "error", "restoring " + rel + " from " + label + " failed (duplicity exit code " + str(rc) + ")\n" + last_lines(err or out)
+
+	problems = []
+	missing = []
+	compared = 0
+	for local in expected:
+		# Checked again: the file may have been written to since the sample
+		# was picked, and then the backup is not expected to match it.
+		if not unchanged_since(local, cutoff):
+			continue
+		restored = os.path.join(dest, os.path.basename(local)) if is_dir else dest
+		local_rel = os.path.relpath(local, root)
+		if not os.path.lexists(restored):
+			missing.append(local_rel)
+			continue
+		if not filecmp.cmp(local, restored, shallow=False):
+			problems.append(local_rel + " was restored with different content than the file on disk")
+			continue
+		if section.get("type") == "database" and local.endswith(".sql") and not dump_is_complete(restored):
+			problems.append(local_rel + " was backed up, but the dump itself is incomplete: it does not end with the dump's completion line")
+			continue
+		compared += 1
+
+	if problems:
+		return "error", "; ".join(problems)
+	if missing:
+		return missing_level, ("restored " + rel + " from " + label + ", but " + ", ".join(missing)
+			+ (" has" if len(missing) == 1 else " have") + " not changed since before it was made and " + ("is" if len(missing) == 1 else "are")
+			+ " not in it" + missing_hint)
+	return "ok", "restored " + rel + " from " + label + " and " + str(compared) + " file(s) match the disk"
+
+
+def run_restore_test(section, config, logger, env, state):
+	"""Run and record one section's restore test. Returns (result, message)."""
+	name = section.get("name")
+	logger.info("RESTORE TEST: %s", name)
+	try:
+		result, message = restore_test_section(section, config, logger, env)
+	except Exception as exc:
+		logger.exception("Unhandled error in the restore test for section %s", name)
+		result, message = "error", "the restore test itself failed: " + str(exc)
+
+	if result == "ok":
+		logger.info("Restore test passed for %s: %s", name, message)
+	elif result == "warning":
+		logger.warning("Restore test for %s: %s", name, message)
+	else:
+		logger.error("Restore test FAILED for %s: %s", name, message)
+
+	section_state = state["sections"].setdefault(name, {})
+	section_state["last_restore_test"] = to_iso(utc_now())
+	section_state["last_restore_test_result"] = result
+	section_state["last_restore_test_detail"] = message.splitlines()[0] if message else ""
+	return result, message
+
+
 def run_backup(args, config, logger):	
 	global TESTMODE
 	selected_section = args.section
@@ -560,6 +1031,7 @@ def run_backup(args, config, logger):
 	skipped = []
 	# (section, detail) pairs so the notification e-mail can say *why* it failed.
 	failure_details = []
+	restore_test_results = []
 
 	def record_failure(section_name, detail):
 		if section_name not in errors:
@@ -770,6 +1242,22 @@ def run_backup(args, config, logger):
 				record_failure(section_name, str(exc))
 				state["sections"].setdefault(section_name, {})["last_result"] = "error"
 
+		# Every section is backed up before any is tested: the backups matter more.
+		if restore_test_settings(config)[0] and not TESTMODE:
+			for section in config.get("sections", []):
+				section_name = section.get("name")
+				if section_name not in successes:
+					continue
+				result, message = run_restore_test(section, config, logger, env, state)
+				restore_test_results.append(section_name + " " + result)
+				if result == "error":
+					# The backup ran, but it cannot be trusted: report the section
+					# as failed only, not as successful and failed at once.
+					successes.remove(section_name)
+					record_failure(section_name, "Restore test failed: " + message)
+				elif result == "warning":
+					warnings.append(section_name + " restore test: " + message.splitlines()[0])
+
 		state["last_run"] = to_iso(now)
 		try:
 			write_state(status_file, state)
@@ -786,6 +1274,7 @@ def run_backup(args, config, logger):
 		logger.info("  Successful: %d (%s)", len(successes), ", ".join(successes) if successes else "none")
 		logger.info("  Skipped: %d (%s)", len(skipped), ", ".join(skipped) if skipped else "none")
 		logger.info("  Errors: %d (%s)", len(errors), ", ".join(errors) if errors else "none")
+		logger.info("  Restore tests: %s", ", ".join(restore_test_results) if restore_test_results else "none")
 		logger.info("  Warnings: %d (%s)", len(warnings), "; ".join(warnings) if warnings else "none")
 		
 		if warnings:
@@ -804,6 +1293,7 @@ def run_backup(args, config, logger):
 				lines.append("Success: " + (", ".join(successes) if successes else "none"))
 				lines.append("Skipped: " + (", ".join(skipped) if skipped else "none"))
 				lines.append("Errors: " + (", ".join(errors) if errors else "none"))
+				lines.append("Restore tests: " + (", ".join(restore_test_results) if restore_test_results else "none"))
 				lines.append("Warnings: " + ("; ".join(warnings) if warnings else "none"))
 				if failure_details:
 					# Without this the reader only gets a section name and has to log in
@@ -908,6 +1398,48 @@ def run_restore(args, config, logger):
 	logger.info("="*60)
 
 
+def run_test_restore(args, config, logger):
+	"""Run the restore test on demand: the same test that follows a backup,
+	usually of the latest backup and now and then of an older chain."""
+	validate_config(config, logger)
+	sections = config.get("sections", [])
+	if args.section:
+		sections = [section for section in sections if section.get("name") == args.section]
+		if not sections:
+			logger.error("Section not found: %s", args.section)
+			sys.exit(1)
+
+	lock_file = config.get("lock_file") or DEFAULT_LOCK_FILE
+	lock = BackupLock(lock_file)
+	try:
+		lock.acquire()
+	except LockHeld as held:
+		logger.error("A backup run is in progress (%s); run the restore test when it has finished.",
+			describe_holder(held.holder, held.age_seconds))
+		sys.exit(1)
+	except LockUnavailable as exc:
+		logger.error("Unable to use the run lock file %s: %s", lock_file, exc)
+		sys.exit(1)
+
+	failed = False
+	try:
+		check_duplicity(logger, config)
+		status_file = config.get("status_file", "/var/lib/humbackup/status.json")
+		state = read_state(status_file, logger)
+		state.setdefault("sections", {})
+		env = build_env(config)
+		for section in sections:
+			result, _ = run_restore_test(section, config, logger, env, state)
+			if result == "error":
+				failed = True
+		write_state(status_file, state)
+	finally:
+		lock.release()
+
+	if failed:
+		sys.exit(1)
+
+
 def run_status(args, config, logger):
 	status_file = config.get("status_file", "/var/lib/humbackup/status.json")
 	state = read_state(status_file, logger)
@@ -926,6 +1458,9 @@ def run_status(args, config, logger):
 		print("  last_full: " + str(info.get("last_full")))
 		print("  last_incremental: " + str(info.get("last_incremental")))
 		print("  last_result: " + str(info.get("last_result")))
+		if info.get("last_restore_test"):
+			print("  last_restore_test: " + str(info.get("last_restore_test")) + " " + str(info.get("last_restore_test_result")))
+			print("    " + str(info.get("last_restore_test_detail")))
 
 
 # ---------------------------------------------------------------------------
@@ -1108,6 +1643,24 @@ def check_config(config):
 		report.warn("remove_older_than", "is set but full_backups_to_keep is not, so remove-older-than is skipped every run")
 	if keep_off and older_off:
 		report.warn("full_backups_to_keep", "no retention is configured, so old backups accumulate on the server forever")
+
+	restore_test = config.get("restore_test")
+	if restore_test is not None:
+		if not isinstance(restore_test, dict):
+			report.error("restore_test", "must be an object")
+		else:
+			if not isinstance(restore_test.get("enabled", True), bool):
+				report.error("restore_test.enabled", "must be true or false, not %r" % (restore_test.get("enabled"),))
+			elif restore_test.get("enabled") is False:
+				report.warn("restore_test.enabled", "is false, so nothing checks that the backups can actually be restored")
+			for key, default in (("max_volumes_per_set", DEFAULT_RESTORE_TEST_MAX_VOLUMES),
+					("timeout_minutes", DEFAULT_RESTORE_TEST_TIMEOUT_MINUTES)):
+				value = restore_test.get(key, default)
+				if not valid_positive_int(value):
+					report.error("restore_test." + key, "must be a whole number of at least 1, not %r" % (value,))
+	if has_selection_filters(config):
+		report.warn("duplicity_options", "has --include/--exclude rules, so the restore test reports a file missing from "
+			"the backup as a warning rather than an error, since it may have been excluded on purpose")
 
 	level = config.get("log_level", "INFO")
 	if str(level).upper() not in LOG_LEVELS:
@@ -1531,6 +2084,8 @@ def parse_args():
   backup.py status
   backup.py check
   backup.py check --online
+  backup.py test-restore
+  backup.py --section home test-restore
   backup.py cleanup
   backup.py --section home cleanup
   backup.py notify-failure humbackup.service
@@ -1548,7 +2103,7 @@ Pass --config to work on a file somewhere else:
 	)
 	parser.add_argument("--config", help="Path to config.json (default: the first path listed below)")
 	parser.add_argument("--version", action="version", version="Humbackup " + VERSION)
-	parser.add_argument("--section", help="Section name (used by backup/restore/status)")
+	parser.add_argument("--section", help="Section name (used by backup/restore/test-restore/status/cleanup)")
 	parser.add_argument("--dry-run", action="store_true", help="Do not execute duplicity (backup only)")
 
 	subparsers = parser.add_subparsers(dest="command")
@@ -1570,6 +2125,8 @@ Pass --config to work on a file somewhere else:
 	check_parser = subparsers.add_parser("check", aliases=["validate"], help="Check config.json for problems without running anything")
 	check_parser.add_argument("--online", action="store_true", help="Also connect to the backup server and check that the destination is writable")
 	check_parser.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors")
+
+	subparsers.add_parser("test-restore", help="Restore a random sample of each section's backups and compare it with the disk")
 
 	cleanup_parser = subparsers.add_parser("cleanup", help="Remove old backups according to retention policies")
 	cleanup_parser.set_defaults()
@@ -1636,6 +2193,9 @@ def main():
 		return
 	if args.command == "cleanup":
 		run_cleanup(args, config, logger)
+		return
+	if args.command == "test-restore":
+		run_test_restore(args, config, logger)
 		return
 	if args.command == "notify-failure":
 		run_notify_failure(args, config, logger)

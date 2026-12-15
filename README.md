@@ -22,7 +22,7 @@ Current version: `4.2.0`.
 2. Configure SSH authentication to the backup destination (password or pre-shared keys).
 3. Update `config.json` with your server address, auth, sections, and schedule.
 
-Note: `backup.py` sets `TMPDIR=/data/duplicity-cache`. Ensure this path exists and is writable for the backup user.
+Note: `backup.py` sets `TMPDIR=/data/duplicity-cache` and uses the same path as duplicity's `--archive-dir` for backups and restores. Ensure this path exists and is writable for the backup user.
 
 ## Upgrading an existing installation
 Run `sudo ./install.sh` and point it at the existing install directory. It detects what is already there and migrates it; there is no separate upgrade procedure.
@@ -81,6 +81,7 @@ The provided `config.json.example` documents the full schema. Key settings:
 - `duplicity_options` applies to backup and restore unless overridden by `restore_options` (string or list).
 - `ssh_auto_accept_host_key`, `ssh_known_hosts_file`, and `ssh_strict_host_key_checking` customize SSH host key handling.
 - `use_encryption` and `encryption_key_id` control GPG encryption.
+- `restore_test` controls the test restore after every backup. See [Restore test](#restore-test).
 
 ### Sections
 Each entry in `sections` defines a backup target.
@@ -125,6 +126,9 @@ Check the configuration without running anything:
 Check the configuration and the connection to the backup server:
 `./backup.py --config /path/to/config.json check --online`
 
+Test-restore a random sample of each section's backups (the same test that follows every backup):
+`./backup.py --config /path/to/config.json test-restore`
+
 ## Checking the configuration
 `backup.py check` (or `validate`) reads `config.json`, reports everything wrong with it at once, and runs nothing. Worth doing after an upgrade or any hand edit, since most of what it catches would otherwise surface as a failed backup at 02:00.
 
@@ -143,6 +147,56 @@ It reaches the server exactly the way duplicity does - same URL, same `ssh_confi
 An unknown host key is an error rather than a prompt: duplicity asks yes/no on the terminal for one, and the systemd timer has no terminal to answer it, so an unseeded `known_hosts` means backups hang the first time they run.
 
 Exits `1` if there are errors, `0` if there are only warnings; `--strict` makes warnings fatal too.
+
+## Restore test
+A backup that cannot be restored is worse than none, because it is trusted. So every backup run ends by restoring one small random sample of each section it backed up and comparing it with the disk.
+
+The sample is picked from the live filesystem, not from the backup's own file list. That is the point: a file that should be in the backup but is not - on a disk mounted under `/home` after the fact (backups run with `--exclude-other-filesystems`), or unreadable by the backup - only shows up when you start from the disk. A dedicated test file could never reveal that.
+
+Which backup is tested:
+- Usually the latest one. It changes every night, so it is checked every night.
+- About one run in seven tests the last backup of a randomly chosen older chain instead (the chains `full_backups_to_keep` retains). Restoring an older point in the *current* chain would prove nothing new - restoring the latest backup already reads the full backup and every incremental after it - but older chains are read by nothing else, and they are what you fall back on if the current chain is damaged or a problem went unnoticed for weeks.
+- Only backups duplicity lists on the server are ever tried, never a date worked out from the schedule. A new server with a single chain simply tests the latest backup every time.
+- Backup times come from duplicity itself (`collection-status`), not from Humbackup's status file. Duplicity stamps a backup when it starts, before reading any file, which is exactly the cutoff below.
+
+How a sample is chosen:
+- A random walk from the section root picks a file, choosing uniformly at each level among the subdirectories and the files that qualify.
+- A file qualifies if it is a regular file on the section's own filesystem whose **ctime** is older than the backup being tested. Those must be in that backup, with exactly the content they have now. ctime rather than mtime, because mtime can be set backwards: a tarball unpacked this morning carries old mtimes without having been in last night's backup.
+- If the file's directory has no subdirectories, the whole directory is restored: its files are usually in the same backup volume, so many files are checked for the price of one.
+- Before downloading anything, `duplicity restore --dry-run` lists the volumes the restore would need. A sample needing more than `max_volumes_per_set` volumes from any one backup set is skipped and another one tried. Each volume is up to 1000 MB, so this is what bounds the cost. On a duplicity too old to list the volumes, only a single file of at most 100 MB is restored.
+
+| Outcome | Result |
+| --- | --- |
+| Restored files match the disk | OK |
+| A qualifying file is not in the backup | **Error** (a warning if `duplicity_options` has `--include`/`--exclude` rules, since the file may be excluded on purpose) |
+| A backup volume fails its manifest hash check, or is missing | **Error**: the backup on the server is damaged |
+| A restored file differs from the unchanged file on disk | **Error** |
+| A database dump does not end with its completion line | **Error**: the dump itself was truncated |
+| A file is not in the backup, but its directory or one above it has changed since (it may have been moved or renamed there afterwards) | Not a problem: another sample is tried |
+| No file in an older chain has been unchanged since it was made (for example, data copied onto this machine recently) | Not a problem: the latest backup is tested instead |
+| No sample within the volume limit found in 10 attempts | Warning |
+| The test is still running after `timeout_minutes` | **Error**: duplicity is stopped, along with the ssh and gpg processes it started |
+
+Errors are reported like a failed backup: the section is listed under errors rather than successes, the run exits `1`, and the notification e-mail includes the details. `status` shows each section's latest result.
+
+Restores use the backup's metadata cache in `/data/duplicity-cache`, so a test downloads only the volumes it needs. (If that cache has lost an older chain's metadata, the first test of that chain downloads it once.) The temporary copy is written under the same directory and removed afterwards. Sampling cannot prove every volume on the server is intact; it reliably catches anything systematic - a lost key, a broken chain, a missing mount - and, run after every backup, covers more of the backup each day.
+
+`test-restore` runs the same test on demand, including the occasional older chain, without backing anything up. `--section` limits it to one section.
+
+```
+"restore_test": {
+  "enabled": true,
+  "max_volumes_per_set": 2,
+  "timeout_minutes": 120
+}
+```
+
+- `enabled` (default `true`): set to `false` to skip the test after backups. `test-restore` still works.
+- `max_volumes_per_set` (default `2`): the most volumes a sample may need from any one backup set.
+- `timeout_minutes` (default `120`): how long one section's test may take, all of its duplicity calls together. A test still running then is stopped and reported as an error, so a hanging server cannot hold the run lock (and with it every later backup) indefinitely. Raise it if a slow link needs longer to download `max_volumes_per_set` volumes. Backups themselves have no timeout.
+
+### With encryption
+With `use_encryption` on, restoring needs the **private** key of `encryption_key_id`, and backups do not. A host that has only the public key backs up fine, but its restore test fails every time, and so would a real restore from that host. Either keep the private key in the backup user's GPG keyring, usable without a prompt (no passphrase, or a passphrase cached by `gpg-agent`), or set `"enabled": false` and test restores somewhere that holds the key.
 
 ## Scheduling and retention
 Scheduling is driven by the systemd timer installed by `install.sh`. The timer runs the backup job nightly (between 00:00 and 04:00 with randomized delay), and `backup.py` decides whether a full or incremental backup is due based on the schedule in `config.json`.
@@ -197,7 +251,7 @@ Every early abort - a configuration error, a missing duplicity, an unusable lock
 Note that these notifications still depend on the host being up and able to send mail. Detecting "the machine is gone" needs external monitoring that alarms on the *absence* of a successful run - the `last_run` timestamp in `status_file` is the value to watch.
 
 ### Exit codes
-`check` exits `1` if it found errors (`--strict` also counts warnings). `backup` and `cleanup` exit `1` if any section failed, and `0` otherwise, so cron, systemd, and monitoring can detect a failed run. A run skipped because another run is legitimately still in progress exits `0`. A section that fails does not stop the other sections: the run continues, the status file is still written, and the failure is reported in the summary and the notification email.
+`check` exits `1` if it found errors (`--strict` also counts warnings). `backup`, `test-restore` and `cleanup` exit `1` if any section failed, and `0` otherwise, so cron, systemd, and monitoring can detect a failed run. A run skipped because another run is legitimately still in progress exits `0`. A section that fails does not stop the other sections: the run continues, the status file is still written, and the failure is reported in the summary and the notification email.
 
 A backup counts as failed if duplicity exits non-zero **or** reports a non-zero `Errors` count in its Backup Statistics.
 
