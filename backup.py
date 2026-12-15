@@ -1947,13 +1947,18 @@ def check_online(report, config, section_names):
 	auto_accept = config.get("ssh_auto_accept_host_key") is True
 	client.set_missing_host_key_policy(paramiko.AutoAddPolicy() if auto_accept else paramiko.RejectPolicy())
 
+	# The same credentials a backup uses (build_common_options and the
+	# FTP_PASSWORD it is given): an identity file only with pre-shared keys,
+	# the password only with password logins. A leftover ssh_identity_file
+	# under password logins is ignored by a backup, so it must be here too.
+	method = config.get("ssh_authentication_method")
 	try:
 		client.connect(
 			hostname=hostname,
 			port=port,
 			username=username,
-			password=config.get("ssh_password") or None,
-			key_filename=config.get("ssh_identity_file") or None,
+			password=(config.get("ssh_password") or None) if method == "password" else None,
+			key_filename=(config.get("ssh_identity_file") or None) if method == "pre-shared keys" else None,
 			allow_agent=True,
 			look_for_keys=True,
 			timeout=ONLINE_TIMEOUT,
