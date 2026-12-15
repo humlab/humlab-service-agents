@@ -22,7 +22,7 @@ import shutil
 import sys
 from datetime import datetime
 
-CURRENT_VERSION = "4.0.0"
+CURRENT_VERSION = "4.3.0"
 
 DEFAULT_LOCK_FILE = "/run/humbackup/humbackup.lock"
 DEFAULT_LOG_FILE = "/var/log/humbackup/humbackup.log"
