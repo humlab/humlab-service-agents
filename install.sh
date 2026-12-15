@@ -49,10 +49,12 @@ ENV_FILE=$CONF_DIR/agents.env
 UNIT_DIR=/etc/systemd/system
 DOCKER_DROPIN=$UNIT_DIR/humlab-vector.service.d/docker.conf
 CLI=/usr/local/bin/humlab-agents
-TIMERS=(humlab-inventory.timer humlab-sbom.timer humlab-discover.timer)
+TIMERS=(humlab-inventory.timer humlab-sbom.timer humlab-discover.timer humlab-backup-status.timer)
 ENROLLED=0
 UNITS=(humlab-vector.service humlab-inventory.service humlab-inventory.timer humlab-sbom.service humlab-sbom.timer
-       humlab-discover.service humlab-discover.timer humlab-gpu.service)
+       humlab-discover.service humlab-discover.timer humlab-gpu.service
+       humlab-backup-status.service humlab-backup-status.timer)
+BACKUP_STATUS=/var/lib/humlab-agents/backup.json
 GPU_DROPIN=$UNIT_DIR/humlab-gpu.service.d/group.conf
 
 # Agents the previous per-user installer put in each service user's home, and a
@@ -227,6 +229,13 @@ DOCKER_LOGS=$(env_get DOCKER_LOGS "")
 # NVIDIA GPU metrics (humlab-gpu.service): nvidia (a driver is installed) or
 # none. Detected by every install and update, not a setting.
 GPU=$(env_get GPU none)
+
+# Backups with humbackup (bundled in humbackup/): auto installs and upgrades it
+# and reports its state to blackbox; none marks this server as not backed up on
+# purpose. Change it with B in the menu. HUMBACKUP_PREFIX is where it is
+# installed, found by install and update.
+BACKUP=$(env_get BACKUP auto)
+HUMBACKUP_PREFIX=$(env_get HUMBACKUP_PREFIX "")
 
 # Paths used in the Vector config.
 DATA_DIR=/var/lib/humlab-vector
@@ -495,6 +504,34 @@ start_agents() {
         || { journalctl -u humlab-vector.service -n 30 --no-pager >&2; fail "humlab-vector did not start"; }
 }
 
+# --- Backups (humbackup) ---
+
+# Installs humbackup from this checkout, or upgrades it when the version differs.
+# A server without a config.json gets it idle (no timer) until it is set up with
+# B in the menu. Never fails the install or update: telemetry does not wait for
+# backups, and blackbox shows what state they are in.
+install_backups() {
+    echo
+    echo "=== Backups (humbackup) ==="
+    "$CLI" backup-install --source "$SCRIPT_DIR/humbackup" \
+        || warn "Humbackup was not installed or upgraded (see above). The agents are unaffected; retry with U."
+    systemctl start humlab-backup-status.service || warn "Could not summarise the backup state (journalctl -u humlab-backup-status)"
+    case "$(backup_state)" in
+        not_configured) log "Backups are not set up on this server yet: run 'sudo ./install.sh' and choose B." ;;
+        invalid)        log "Humbackup's config has errors: run 'sudo ./install.sh' and choose B, then C." ;;
+    esac
+}
+
+# State of the backups as blackbox sees it: none, not_installed, not_configured,
+# invalid, configured, or empty before the first summary.
+backup_state() {
+    python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("state", ""))' "$BACKUP_STATUS" 2>/dev/null || true
+}
+
+backup_menu() {
+    checkout_cli backup --source "$SCRIPT_DIR/humbackup"
+}
+
 # --- Connection checks ---
 
 # http_code <url> <curl config>: status code of a GET. Credentials go in as a
@@ -574,6 +611,7 @@ do_install() {
     remove_legacy_agents
     start_agents
     check_connections
+    install_backups
     echo
     log "Done. 'sudo ./install.sh' now opens a menu for later changes; the first SBOM scan"
     log "runs within a day (start it from the menu with S)."
@@ -600,6 +638,7 @@ do_update() {
     remove_legacy_agents
     start_agents
     check_connections
+    install_backups
 }
 
 do_services() {
@@ -632,6 +671,8 @@ do_status() {
     echo
     [ -x "$CLI" ] && "$CLI" list
     echo
+    [ -x "$CLI" ] && "$CLI" backup-status --verbose
+    echo
     echo "Warnings from the last hour:"
     journalctl --no-pager -p warning --since -1h -n 20 -u humlab-vector.service -u humlab-inventory.service -u humlab-sbom.service -u humlab-discover.service || true
 }
@@ -648,6 +689,7 @@ do_uninstall() {
     rm -f "$CLI"
     rm -rf -- "$LIB_DIR"
     log "Removed. Kept $CONF_DIR (settings, secrets, service registry) and /var/lib/humlab-vector (buffers)."
+    log "Humbackup was left installed and its backups keep running; remove it by hand if you want them to stop."
     log "Delete those and the users humlab-vector and humlab-sbom by hand if you don't need them."
 }
 
@@ -688,6 +730,10 @@ run_scan() {
     fi
 }
 
+humbackup_version() {
+    sed -n 's/^VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$1/backup.py" 2>/dev/null | head -n1
+}
+
 # True if this checkout would install something different from what runs now.
 checkout_differs() {
     local rendered differs=1
@@ -700,6 +746,13 @@ checkout_differs() {
         for u in "${UNITS[@]}"; do
             cmp -s "$SCRIPT_DIR/systemd/$u" "$UNIT_DIR/$u" || differs=1
         done
+        # A newer humbackup in the checkout (where backups are not turned off).
+        local prefix
+        prefix=$(env_get HUMBACKUP_PREFIX "")
+        if [ "$(env_get BACKUP auto)" != none ] && [ -n "$prefix" ] \
+            && [ "$(humbackup_version "$SCRIPT_DIR/humbackup")" != "$(humbackup_version "$prefix")" ]; then
+            differs=1
+        fi
     fi
     rm -f "$rendered"
     [ $differs = 1 ]
@@ -720,6 +773,14 @@ menu_header() {
     else
         echo "  Last SBOM scan:          not run since boot"
     fi
+    case "$(backup_state)" in
+        configured)     echo "  Backups:                 on" ;;
+        invalid)        echo "  Backups:                 config has errors (B)" ;;
+        not_configured) echo "  Backups:                 not set up yet (B)" ;;
+        not_installed)  echo "  Backups:                 humbackup not installed (B)" ;;
+        none)           echo "  Backups:                 off for this server" ;;
+        *)              echo "  Backups:                 unknown (U installs the backup summary)" ;;
+    esac
     if [ "$(env_get SERVICE_DISCOVERY auto)" = auto ]; then
         echo "  Service discovery:       nightly; unregisters after $(env_get SERVICE_EXPIRE_DAYS 60) days without containers"
     else
@@ -734,6 +795,7 @@ menu_header() {
   [E] Enroll with a new key
   [C] Check the connections to blackbox
   [S] Scan images and upload SBOMs now
+  [B] Backups: status, set up, turn off
   [U] Update the agents from this checkout (after git pull)
   [W] Run the whole setup wizard again
   [X] Uninstall
@@ -773,6 +835,7 @@ do_menu() {
             e) run_action do_enroll ;;
             c) run_action check_connections ;;
             s) run_action run_scan ;;
+            b) run_action backup_menu ;;
             u) run_action do_update ;;
             w) run_action do_install ;;
             x) run_action do_uninstall; installed || return 0 ;;

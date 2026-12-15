@@ -399,5 +399,202 @@ class HostInfo(unittest.TestCase):
         self.assertEqual(names[:2], ["host_os_info", "host_reboot_required"])
 
 
+class Backup(unittest.TestCase):
+    """humbackup state: collector (root) and the metrics hostinfo makes of it."""
+
+    NOW = 1_800_000_000.0
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name)
+        self.prefix = self.dir / "opt/humbackup"
+        self.units = self.dir / "units"
+        self.units.mkdir()
+        self.checks = []
+        self.timer = {"LoadState": "loaded", "ActiveState": "active"}
+        self.service = {"LoadState": "loaded", "ActiveState": "inactive", "Result": "success"}
+        self.check_result = (0, "No problems found.\n")
+
+    def install(self, version="4.3.0"):
+        self.prefix.mkdir(parents=True, exist_ok=True)
+        (self.prefix / "backup.py").write_text(f'#!/usr/bin/env python3\nVERSION = "{version}"\n')
+
+    def config(self, **over):
+        status = self.dir / "status.json"
+        cfg = {"backup_server_address": "backup.example.org", "backup_server_user": "web-01",
+               "ssh_password": "s3cret", "status_file": str(status),
+               "schedule": {"full_backup_interval": "3mo", "incremental_interval": "1d",
+                            "expected_run_interval": "1d", "missed_backup_grace": "2d"},
+               "sections": [{"name": "etc", "type": "directory", "path": "/etc"},
+                            {"name": "pg", "type": "database", "db_type": "postgresql", "password": "dbpw",
+                             "incremental_interval": "12h"}]}
+        cfg.update(over)
+        (self.prefix / "config.json").write_text(json.dumps(cfg))
+        return status
+
+    def props(self, unit, *names):
+        return self.timer if unit == "humbackup.timer" else self.service
+
+    def check(self, prefix, config):
+        self.checks.append(config)
+        return self.check_result
+
+    def collect(self, env=None, previous=None):
+        return ha.collect_backup_status(env or {}, now=self.NOW, previous=previous, check=self.check,
+                                        props=self.props, unit_dir=self.units, prefixes=(str(self.prefix),))
+
+    def test_intervals(self):
+        self.assertEqual(ha.interval_seconds("1d"), 86400)
+        self.assertEqual(ha.interval_seconds("12h"), 43200)
+        self.assertEqual(ha.interval_seconds("2w"), 14 * 86400)
+        self.assertEqual(ha.interval_seconds(2), 2 * 86400)
+        self.assertAlmostEqual(ha.interval_seconds("3mo") / 86400, 91.3125)
+        for off in ("none", "off", "", "soon", None, True):
+            self.assertIsNone(ha.interval_seconds(off))
+
+    def test_iso_seconds(self):
+        self.assertEqual(ha.iso_seconds("2027-01-15T08:00:00Z"), ha.iso_seconds("2027-01-15T08:00:00+00:00"))
+        self.assertEqual(ha.iso_seconds("2027-01-15T08:00:00"), ha.iso_seconds("2027-01-15T08:00:00Z"))
+        self.assertIsNone(ha.iso_seconds("yesterday"))
+        self.assertIsNone(ha.iso_seconds(None))
+
+    def test_unit_gives_prefix_and_config(self):
+        (self.units / "humbackup.service").write_text(
+            "[Service]\nExecStart=/usr/bin/python3 /srv/hb/backup.py --config /srv/hb/conf.json backup\n")
+        self.assertEqual(ha.humbackup_unit_paths(self.units), ("/srv/hb", "/srv/hb/conf.json"))
+        (self.units / "humbackup.service").write_text("[Service]\nExecStart=/opt/humbackup/backup.py backup\n")
+        self.assertEqual(ha.humbackup_unit_paths(self.units), ("/opt/humbackup", ""))
+
+    def test_not_installed_and_turned_off(self):
+        self.assertEqual(self.collect()["state"], "not_installed")
+        self.install()
+        st = self.collect({"BACKUP": "none"})
+        self.assertEqual(st["state"], "none")
+        self.assertEqual(self.checks, [])
+
+    def test_missing_or_example_config_is_not_configured(self):
+        self.install()
+        self.assertEqual(self.collect()["state"], "not_configured")
+        self.config(backup_server_address="example.com")
+        self.assertEqual(self.collect()["state"], "not_configured")
+        self.config(sections=[])
+        self.assertEqual(self.collect()["state"], "not_configured")
+        (self.prefix / "config.json").write_text("{ nope")
+        self.assertEqual(self.collect()["state"], "invalid")
+        self.assertEqual(self.checks, [])
+
+    def test_configured(self):
+        self.install()
+        status = self.config()
+        status.write_text(json.dumps({"last_run": "2027-01-15T02:00:00Z", "sections": {
+            "etc": {"last_backup": "2027-01-15T02:00:00Z", "last_full": "2026-12-01T02:00:00Z",
+                    "last_result": "success", "last_restore_test": "2027-01-15T02:10:00Z",
+                    "last_restore_test_result": "ok"},
+            "pg": {"last_backup": "2027-01-10T02:00:00Z", "last_result": "error"}}}))
+        st = self.collect()
+        self.assertEqual(st["state"], "configured")
+        self.assertEqual((st["version"], st["timer"], st["check_errors"]), ("4.3.0", "active", 0))
+        self.assertEqual(st["expected_interval"], 86400)
+        self.assertEqual(st["grace"], 2 * 86400)
+        etc, pg = st["sections"]
+        self.assertEqual(etc["last_backup"], ha.iso_seconds("2027-01-15T02:00:00Z"))
+        self.assertEqual((etc["restore_test"], etc["interval"]), ("ok", 86400))
+        self.assertEqual((pg["last_result"], pg["interval"], pg["full_interval"]), ("error", 43200, ha.interval_seconds("3mo")))
+        self.assertIsNone(pg["last_full"])
+        # Nothing secret, and no paths, in what any local user may read.
+        text = json.dumps(st)
+        for secret in ("s3cret", "dbpw", "backup.example.org", "/etc"):
+            self.assertNotIn(secret, text)
+
+    def test_check_runs_again_only_when_something_changed(self):
+        self.install()
+        self.config()
+        first = self.collect()
+        self.collect(previous=first)
+        self.assertEqual(len(self.checks), 1)
+        self.config(log_level="DEBUG")       # different size
+        self.check_result = (1, "ERROR  sections: ...\n\n2 error(s), 0 warning(s)\n")
+        st = self.collect(previous=first)
+        self.assertEqual(len(self.checks), 2)
+        self.assertEqual((st["state"], st["check_errors"]), ("invalid", 2))
+
+    def test_running_and_failed_service(self):
+        self.install()
+        self.config()
+        self.service = {"LoadState": "loaded", "ActiveState": "activating", "Result": "exit-code"}
+        self.timer = {"LoadState": "not-found"}
+        st = self.collect()
+        self.assertEqual((st["running"], st["service_result"], st["timer"]), (True, "exit-code", "missing"))
+
+    def events(self, status, now=None):
+        path = self.dir / "backup.json"
+        path.write_text(json.dumps(status))
+
+        def gauge(name, value, tags=None):
+            return (name, tags or {}, value)
+        return ha.backup_events(path, self.NOW if now is None else now, gauge)
+
+    def test_events(self):
+        self.install()
+        status = self.config()
+        status.write_text(json.dumps({"sections": {"etc": {
+            "last_backup": "2027-01-15T02:00:00Z", "last_result": "success", "last_restore_test_result": "error"}}}))
+        ev = self.events(self.collect())
+        self.assertIn(("host_backup_info", {"state": "configured", "version": "4.3.0", "timer": "active"}, 1), ev)
+        self.assertIn(("host_backup_run_failed", {}, 0), ev)
+        self.assertIn(("host_backup_section_info", {"section": "pg", "type": "database"}, 1), ev)
+        self.assertIn(("host_backup_section_ok", {"section": "etc"}, 1), ev)
+        self.assertIn(("host_backup_section_restore_test_info", {"section": "etc", "result": "error"}, 1), ev)
+        self.assertIn(("host_backup_section_interval_seconds", {"section": "pg"}, 43200.0), ev)
+        names = {e[0] for e in ev}
+        self.assertNotIn("host_backup_last_run_timestamp_seconds", names)   # never ran
+        # pg was never backed up: no success time, no result.
+        self.assertFalse([e for e in ev if e[1].get("section") == "pg" and e[0] in (
+            "host_backup_section_last_success_timestamp_seconds", "host_backup_section_ok")])
+
+    def test_stale_or_missing_status(self):
+        self.assertEqual(self.events({"state": "configured", "collected": self.NOW - 7200}),
+                         [("host_backup_info", {"state": "unknown", "version": "", "timer": ""}, 1)])
+        self.assertEqual(ha.backup_events(self.dir / "missing.json", self.NOW, None), [])
+
+    def test_hostinfo_includes_backup(self):
+        root = self.dir / "root"
+        path = root / str(ha.BACKUP_STATUS).lstrip("/")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"state": "none", "collected": self.NOW}))
+        (root / "proc").mkdir()
+        (root / "proc/stat").write_text("btime 1000\n")
+        ev = ha.hostinfo_events(root, lambda: SimpleNamespace(release="6.8.0", machine="x86_64"),
+                                lambda boot: [], now=lambda: self.NOW)
+        self.assertIn({"state": "none", "version": "", "timer": ""},
+                      [e["metric"].get("tags") for e in ev if e["metric"]["name"] == "host_backup_info"])
+
+    def test_set_env_value(self):
+        env = self.dir / "agents.env"
+        env.write_text("# c\nHOST_NAME=web-01\nBACKUP=auto\n")
+        ha.set_env_value("BACKUP", "none", env)
+        ha.set_env_value("HUMBACKUP_PREFIX", "/opt/humbackup", env)
+        self.assertEqual(ha.read_env(env), {"HOST_NAME": "web-01", "BACKUP": "none", "HUMBACKUP_PREFIX": "/opt/humbackup"})
+        self.assertTrue(env.read_text().startswith("# c\n"))
+
+    def test_suggest_sections(self):
+        dirs = {"/etc", "/home", "/srv", "/data/app", "/srv/visp"}
+        services = [ha.Service("visp", "quadlet", "podman", "visp", "/srv/visp"),
+                    ha.Service("App Two", "compose", "docker", "root", "/data/app"),
+                    ha.Service("gone", "compose", "docker", "root", "/data/gone"),
+                    ha.Service("c", "container", "docker", "root", "")]
+        self.assertEqual(ha.suggest_sections(services, isdir=lambda p: p in dirs),
+                         [("etc", "/etc"), ("home", "/home"), ("srv", "/srv"), ("app-two", "/data/app")])
+
+    def test_listening_ports(self):
+        net = self.dir / "net"
+        net.mkdir()
+        head = "  sl  local_address rem_address   st\n"
+        (net / "tcp").write_text(head + "   0: 0100007F:1538 00000000:0000 0A x\n   1: 0100007F:0CEA 0100007F:9999 01 x\n")
+        (net / "tcp6").write_text(head + "   0: 00000000000000000000000000000000:0CEA 00000000000000000000000000000000:0000 0A x\n")
+        self.assertEqual(ha.listening_ports(net), {5432, 3306})
+
+
 if __name__ == "__main__":
     unittest.main()

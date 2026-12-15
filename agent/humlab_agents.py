@@ -10,7 +10,12 @@
   humlab-agents render TPL ENV     Fill @NAME@ placeholders in TPL from ENV
   humlab-agents gpu-check          Exit 0 if nvidia-smi works here (install.sh)
   humlab-agents gpu-exporter       Serve NVIDIA GPU metrics on 127.0.0.1 for Vector
-  humlab-agents hostinfo           Print OS and pending-reboot metrics for Vector
+  humlab-agents hostinfo           Print OS, pending-reboot and backup metrics for Vector
+  humlab-agents backup-status      Summarise humbackup's state for hostinfo (timer, root)
+  humlab-agents backup-install --source DIR
+                                   Install or upgrade humbackup from DIR (install.sh)
+  humlab-agents backup --source DIR
+                                   Backups: status, setup wizard, turn off (menu B)
 
 Runs as root (from install.sh or systemd), except gpu-exporter, which runs as
 an unprivileged dynamic user in humlab-gpu.service, and hostinfo, which Vector
@@ -20,12 +25,14 @@ the user who owns it, and runs syft unprivileged. Standard library only.
 
 import argparse
 import configparser
+import getpass
 import glob
 import json
 import os
 import pwd
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -37,7 +44,7 @@ import urllib.request
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1423,6 +1430,8 @@ def cmd_gpu_exporter(args) -> int:
 #                 packages (glibc, systemd, ...) installed after boot
 #       kernel    a newer kernel is installed, or the running one was removed
 #   host_reboot_required_since_timestamp_seconds  when the oldest reason arose
+#   host_backup_*                     humbackup's state, from BACKUP_STATUS (see
+#                                     "Backups" below)
 
 # Packages that only take effect after a reboot, as dnf's needs-restarting -r
 # lists them. The kernel itself is found from the installed kernels instead.
@@ -1531,7 +1540,8 @@ def reboot_reasons(root: Path, kernel: str, rpm_after=rpm_installed_after) -> li
     return reasons
 
 
-def hostinfo_events(root: Path = Path("/"), uname=os.uname, rpm_after=rpm_installed_after) -> list:
+def hostinfo_events(root: Path = Path("/"), uname=os.uname, rpm_after=rpm_installed_after,
+                    now=time.time) -> list:
     def label(v: str) -> str:
         return CONTROL_CHARS.sub("", v)[:LABEL_MAX]
 
@@ -1553,6 +1563,7 @@ def hostinfo_events(root: Path = Path("/"), uname=os.uname, rpm_after=rpm_instal
         events.append(gauge("host_reboot_required_info", 1, {"reason": reason, "packages": ",".join(pkgs)}))
     if reasons:
         events.append(gauge("host_reboot_required_since_timestamp_seconds", min(s for *_, s in reasons)))
+    events.extend(backup_events(root / str(BACKUP_STATUS).lstrip("/"), now(), gauge))
     return events
 
 
@@ -1560,6 +1571,734 @@ def cmd_hostinfo(args) -> int:
     for e in hostinfo_events():
         print(json.dumps(e, separators=(",", ":")))
     return 0
+
+
+# --- Backups (humbackup) -------------------------------------------------------
+#
+# Humbackup ships in this checkout (humbackup/, a git subtree of the humbackup
+# repository). install.sh installs or upgrades it with `backup-install`; the
+# setup wizard (`backup`, menu B) writes its config.json and turns on its timer.
+#
+# What blackbox sees takes two steps, because humbackup's config.json is
+# root-only and holds passwords while hostinfo runs as humlab-vector:
+#   1. `backup-status` (root, humlab-backup-status.timer) reads the config and
+#      status file and writes BACKUP_STATUS: no secrets, no paths, mode 0644.
+#   2. hostinfo turns BACKUP_STATUS into host_backup_* metrics (backup_events).
+#
+# States:
+#   none            turned off on purpose (BACKUP=none in agents.env)
+#   not_installed   no humbackup on this server (or no apt-get to install it)
+#   not_configured  no config.json, or still the example's backup server
+#   invalid         config.json does not parse, or `backup.py check` reports errors
+#   configured      ready; how the backups go is in the section metrics
+#   unknown         (hostinfo only) BACKUP_STATUS is missing or stale
+
+HUMBACKUP_DEFAULT_PREFIX = "/opt/humbackup"
+HUMBACKUP_PREFIXES = (HUMBACKUP_DEFAULT_PREFIX, "/home/humbackup", "/usr/local/humbackup")
+UNIT_DIR = Path(os.environ.get("HUMLAB_UNIT_DIR", "/etc/systemd/system"))
+HUMBACKUP_UNIT = "humbackup.service"
+HUMBACKUP_TIMER = "humbackup.timer"
+ENV_FILE = CONF_DIR / "agents.env"
+BACKUP_STATUS = Path(os.environ.get("HUMLAB_BACKUP_STATUS", "/var/lib/humlab-agents/backup.json"))
+# backup.json older than this means the collector stopped: hostinfo says unknown.
+BACKUP_STALE = 3600
+# A config.json still pointing here was copied from the example, never filled in.
+PLACEHOLDER_SERVERS = ("", "example.com")
+BACKUP_SSH_KEY = "/root/.ssh/humbackup_ed25519"
+BACKUP_DUMP_DIR = "/var/backups/humbackup"
+# backup.py sets TMPDIR and duplicity's --archive-dir to this path.
+DUPLICITY_CACHE = "/data/duplicity-cache"
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+DB_PORTS = {"postgresql": 5432, "mysql": 3306}
+DB_CLIENT = {"postgresql": ("pg_dumpall", "postgresql-client"), "mysql": ("mysqldump", "default-mysql-client")}
+
+
+def read_env(path: Path = None) -> dict:
+    """KEY=value lines of agents.env."""
+    values = {}
+    try:
+        text = (path or ENV_FILE).read_text()
+    except OSError:
+        return values
+    for line in text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
+def set_env_value(key: str, value: str, path: Path = None) -> None:
+    """Set KEY=value in agents.env (added at the end if missing). No-op without the file."""
+    path = path or ENV_FILE
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    out, done = [], False
+    for line in lines:
+        if line.split("=", 1)[0].strip() == key and not line.lstrip().startswith("#"):
+            if not done:
+                out.append(f"{key}={value}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"{key}={value}")
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text("\n".join(out) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def humbackup_version(prefix) -> str:
+    """VERSION in prefix/backup.py; "1.x" for one without it, "" when there is none."""
+    try:
+        text = (Path(prefix) / "backup.py").read_text(errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r'^VERSION\s*=\s*"([^"]+)"', text, re.M)
+    return m.group(1) if m else "1.x"
+
+
+def humbackup_unit_paths(unit_dir: Path = None) -> tuple:
+    """(prefix, config) from humbackup.service's ExecStart; "" for what it does not say."""
+    try:
+        text = ((unit_dir or UNIT_DIR) / HUMBACKUP_UNIT).read_text(errors="replace")
+    except OSError:
+        return "", ""
+    m = re.search(r"^ExecStart=.*?(/\S+)/backup\.py\b(.*)$", text, re.M)
+    if not m:
+        return "", ""
+    config = re.search(r"--config[= ](\S+)", m.group(2))
+    return m.group(1), config.group(1) if config else ""
+
+
+def find_humbackup(env: dict, unit_dir: Path = None, prefixes=HUMBACKUP_PREFIXES) -> tuple:
+    """(prefix, config path) of the installed humbackup. prefix is "" when there is
+    none; config is where it is read from, whether it exists or not."""
+    unit_prefix, config = humbackup_unit_paths(unit_dir)
+    prefix = ""
+    for p in (unit_prefix, env.get("HUMBACKUP_PREFIX", ""), *prefixes):
+        if p and (Path(p) / "backup.py").is_file():
+            prefix = p
+            break
+    if not config and prefix:
+        # backup.py without --config searches /etc/humbackup first.
+        config = f"{prefix}/config.json"
+        if not Path(config).is_file() and Path("/etc/humbackup/config.json").is_file():
+            config = "/etc/humbackup/config.json"
+    return prefix, config
+
+
+def interval_seconds(value):
+    """Seconds of a humbackup interval ("1d", "12h", "2w", "3mo", a number of days);
+    None when it is off or unreadable. Months count as their average length."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) * 86400
+    s = str(value).strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(mo|mos|month|months|w|d|h)?", s)
+    if not m:
+        return None
+    n, unit = float(m.group(1)), m.group(2) or "d"
+    if unit.startswith("mo"):
+        return n * 30.4375 * 86400
+    return n * {"w": 7 * 86400, "d": 86400, "h": 3600}[unit]
+
+
+def iso_seconds(value):
+    """Epoch seconds of an ISO time as humbackup writes it (UTC, "Z"), or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def read_humbackup_config(path) -> tuple:
+    """(state, config dict or None, detail) for a config.json."""
+    try:
+        text = Path(path).read_text()
+    except FileNotFoundError:
+        return "not_configured", None, f"{path} does not exist"
+    except OSError as e:
+        return "invalid", None, f"cannot read {path}: {e.strerror}"
+    try:
+        cfg = json.loads(text)
+    except ValueError as e:
+        return "invalid", None, f"{path} is not valid JSON: {e}"
+    if not isinstance(cfg, dict):
+        return "invalid", None, f"{path} is not a JSON object"
+    if str(cfg.get("backup_server_address") or "").strip() in PLACEHOLDER_SERVERS:
+        return "not_configured", cfg, f"{path} has no backup server yet"
+    if not [s for s in cfg.get("sections") or [] if isinstance(s, dict)]:
+        return "not_configured", cfg, f"{path} has no sections"
+    return "configured", cfg, ""
+
+
+def unit_props(unit: str, *props) -> dict:
+    exe = shutil.which("systemctl", path=SAFE_PATH)
+    if not exe:
+        return {}
+    try:
+        out = subprocess.run([exe, "show", unit, "-p", ",".join(props)], capture_output=True,
+                             text=True, timeout=20, env={"PATH": SAFE_PATH}).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def run_humbackup_check(prefix: str, config: str, online: bool = False, show: bool = False) -> tuple:
+    """(exit code, output) of `backup.py check`. Not with -I: backup.py imports util.py
+    from its own directory."""
+    argv = ["/usr/bin/python3", f"{prefix}/backup.py", "--config", config, "check"] + (["--online"] if online else [])
+    sys.stdout.flush()
+    try:
+        if show:
+            return subprocess.run(argv, cwd=prefix, timeout=600).returncode, ""
+        r = subprocess.run(argv, cwd=prefix, capture_output=True, text=True, timeout=300)
+        return r.returncode, r.stdout + r.stderr
+    except subprocess.TimeoutExpired:
+        return 1, "backup.py check did not finish in time"
+    except OSError as e:
+        return 1, f"cannot run backup.py check: {e.strerror}"
+
+
+def collect_backup_status(env: dict, now: float = None, previous: dict = None,
+                          check=run_humbackup_check, props=unit_props, unit_dir: Path = None,
+                          prefixes=HUMBACKUP_PREFIXES) -> dict:
+    """What blackbox may know about this server's backups (see the comment above)."""
+    now = time.time() if now is None else now
+    out = {"collected": now, "state": "", "detail": "", "version": "", "timer": "missing",
+           "service_result": "", "running": False, "last_run": None, "expected_interval": None,
+           "grace": None, "check_errors": None, "check_key": "", "sections": []}
+    prefix, config = find_humbackup(env, unit_dir, prefixes)
+    out["version"] = humbackup_version(prefix) if prefix else ""
+    timer = props(HUMBACKUP_TIMER, "LoadState", "ActiveState")
+    if timer.get("LoadState") == "loaded":
+        out["timer"] = "active" if timer.get("ActiveState") == "active" else "inactive"
+    svc = props(HUMBACKUP_UNIT, "LoadState", "ActiveState", "Result")
+    if svc.get("LoadState") == "loaded":
+        # A oneshot is "activating" while it runs.
+        out["running"] = svc.get("ActiveState") in ("activating", "active", "deactivating")
+        out["service_result"] = svc.get("Result", "")
+
+    if env.get("BACKUP", "auto") == "none":
+        out.update(state="none", detail="turned off for this server (BACKUP=none in agents.env)")
+        return out
+    if not prefix:
+        out.update(state="not_installed", detail="humbackup is not installed")
+        return out
+    state, cfg, detail = read_humbackup_config(config)
+    out.update(state=state, detail=detail)
+    if state != "configured":
+        return out
+
+    schedule = cfg.get("schedule") if isinstance(cfg.get("schedule"), dict) else {}
+    out["expected_interval"] = interval_seconds(schedule.get("expected_run_interval",
+                                                             schedule.get("incremental_interval", "1d")))
+    grace = interval_seconds(schedule.get("missed_backup_grace", "0d")) or 0.0
+    out["grace"] = grace
+    status_file = cfg.get("status_file") or "/var/lib/humbackup/status.json"
+    try:
+        history = json.loads(Path(status_file).read_text())
+    except (OSError, ValueError):
+        history = {}
+    if not isinstance(history, dict):
+        history = {}
+    out["last_run"] = iso_seconds(history.get("last_run"))
+    states = history.get("sections") if isinstance(history.get("sections"), dict) else {}
+    for sec in cfg.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        name = str(sec.get("name") or "")
+        st = states.get(name) if isinstance(states.get(name), dict) else {}
+        full = sec.get("full_backup_interval") or schedule.get("full_backup_interval", "1mo")
+        inc = sec.get("incremental_interval") or schedule.get("incremental_interval", "1d")
+        out["sections"].append({
+            "name": name,
+            "type": str(sec.get("type") or ""),
+            "last_backup": iso_seconds(st.get("last_backup")),
+            "last_full": iso_seconds(st.get("last_full")),
+            "last_result": str(st.get("last_result") or ""),
+            "interval": interval_seconds(inc),
+            "full_interval": interval_seconds(full),
+            "grace": interval_seconds(sec["missed_backup_grace"]) if sec.get("missed_backup_grace") else grace,
+            "restore_test": str(st.get("last_restore_test_result") or ""),
+            "restore_test_time": iso_seconds(st.get("last_restore_test")),
+        })
+
+    # `backup.py check` again when the config or humbackup changed, and daily
+    # (it also checks the machine: directories, client tools, the keyring).
+    try:
+        c = os.stat(config)
+        key = f"{c.st_mtime_ns}:{c.st_size}:{out['version']}:{time.strftime('%Y-%m-%d', time.gmtime(now))}"
+    except OSError:
+        key = ""
+    if previous and key and previous.get("check_key") == key and isinstance(previous.get("check_errors"), int):
+        out["check_errors"] = previous["check_errors"]
+    else:
+        rc, text = check(prefix, config)
+        m = re.search(r"(\d+) error\(s\)", text)
+        out["check_errors"] = int(m.group(1)) if m else (1 if rc else 0)
+    out["check_key"] = key
+    if out["check_errors"]:
+        out.update(state="invalid", detail=f"backup.py check reports {out['check_errors']} error(s)")
+    return out
+
+
+def previous_backup_status():
+    try:
+        previous = json.loads(BACKUP_STATUS.read_text())
+    except (OSError, ValueError):
+        return None
+    return previous if isinstance(previous, dict) else None
+
+
+def cmd_backup_status(args) -> int:
+    status = collect_backup_status(read_env(), previous=previous_backup_status())
+    BACKUP_STATUS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = BACKUP_STATUS.with_name(BACKUP_STATUS.name + ".new")
+    tmp.write_text(json.dumps(status, indent=1) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, BACKUP_STATUS)
+    if getattr(args, "verbose", False):
+        print_backup_summary(status)
+    return 0
+
+
+def backup_events(path: Path, now: float, gauge) -> list:
+    """host_backup_* metrics from BACKUP_STATUS; none at all if the file is missing
+    (an agent too old to report, as blackbox tells it)."""
+    try:
+        st = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(st, dict):
+        return []
+
+    def num(v):
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    state = str(st.get("state") or "unknown")
+    collected = num(st.get("collected"))
+    if collected is None or now - collected > BACKUP_STALE:
+        state = "unknown"
+    events = [gauge("host_backup_info", 1, {"state": state, "version": str(st.get("version") or ""),
+                                            "timer": str(st.get("timer") or "")})]
+    if state == "unknown":
+        return events
+    result = str(st.get("service_result") or "")
+    events.append(gauge("host_backup_run_failed", 0 if result in ("", "success") else 1))
+    events.append(gauge("host_backup_running", 1 if st.get("running") is True else 0))
+    for name, key in (("host_backup_last_run_timestamp_seconds", "last_run"),
+                      ("host_backup_expected_interval_seconds", "expected_interval"),
+                      ("host_backup_grace_seconds", "grace"),
+                      ("host_backup_config_errors", "check_errors")):
+        if num(st.get(key)) is not None:
+            events.append(gauge(name, num(st[key])))
+    for sec in st.get("sections") or []:
+        if not isinstance(sec, dict) or not sec.get("name"):
+            continue
+        tags = {"section": str(sec["name"])}
+        events.append(gauge("host_backup_section_info", 1, {**tags, "type": str(sec.get("type") or "")}))
+        for name, key in (("host_backup_section_last_success_timestamp_seconds", "last_backup"),
+                          ("host_backup_section_last_full_timestamp_seconds", "last_full"),
+                          ("host_backup_section_interval_seconds", "interval"),
+                          ("host_backup_section_full_interval_seconds", "full_interval"),
+                          ("host_backup_section_grace_seconds", "grace"),
+                          ("host_backup_section_restore_test_timestamp_seconds", "restore_test_time")):
+            if num(sec.get(key)) is not None:
+                events.append(gauge(name, num(sec[key]), tags))
+        if sec.get("last_result"):
+            events.append(gauge("host_backup_section_ok", 1 if sec["last_result"] == "success" else 0, tags))
+        if sec.get("restore_test"):
+            events.append(gauge("host_backup_section_restore_test_info", 1,
+                                {**tags, "result": str(sec["restore_test"])}))
+    return events
+
+
+# --- Installing humbackup and the setup wizard ---
+
+def install_humbackup(source: Path, env: dict, systemd=None, pg: bool = False, my: bool = False,
+                      force: bool = False) -> int:
+    """Install or upgrade humbackup from source with its own installer, unattended.
+    Skipped when the same version is installed (unless force or systemd is given).
+    The timer is set up only where units exist already or config.json is filled
+    in: a new server's backups start from the wizard, never from the example."""
+    want = humbackup_version(source)
+    if not want:
+        log(f"WARNING: no humbackup in {source}; backups not installed")
+        return 1
+    if not shutil.which("apt-get", path=SAFE_PATH):
+        log("WARNING: humbackup's installer supports apt-get (Debian, Ubuntu) only; not installed here. "
+            "Blackbox shows this server's backups as not installed; turn them off with menu B if that is intended.")
+        return 0
+    prefix, config = find_humbackup(env)
+    prefix = prefix or HUMBACKUP_DEFAULT_PREFIX
+    have = humbackup_version(prefix)
+    set_env_value("HUMBACKUP_PREFIX", prefix)
+    if have == want and not force and systemd is None:
+        log(f"Humbackup {have} is installed in {prefix}")
+        return 0
+    if config and Path(config).is_file() and os.path.realpath(config) != os.path.realpath(f"{prefix}/config.json"):
+        # Its installer always points the unit at PREFIX/config.json.
+        log(f"WARNING: humbackup reads {config}, but its installer would switch it to {prefix}/config.json. "
+            f"Not upgraded (still {have}): move the config to {prefix}/config.json and run the update again.")
+        return 0
+    if systemd is None:
+        # 1.x kept its config in config-full.json and ran from cron; the installer
+        # adopts it and retires the cron entries once the timer runs.
+        systemd = (UNIT_DIR / HUMBACKUP_UNIT).exists() or Path(prefix, "config-full.json").is_file() or \
+            read_humbackup_config(f"{prefix}/config.json")[0] == "configured"
+    log(f"Installing humbackup {want} in {prefix}" + (f" (upgrading {have})" if have else ""))
+    sys.stdout.flush()
+    child_env = {"PATH": SAFE_PATH, "HOME": "/root", "LANG": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive",
+                 "PREFIX": prefix, "INSTALL_PG": "y" if pg else "n", "INSTALL_MY": "y" if my else "n",
+                 "INSTALL_SYSTEMD": "Y" if systemd else "n", "DISABLE_CRON": "Y"}
+    try:
+        rc = subprocess.run(["/bin/bash", str(source / "install.sh")], env=child_env, cwd="/",
+                            stdin=subprocess.DEVNULL).returncode
+    except OSError as e:
+        log(f"WARNING: could not run humbackup's installer: {e.strerror}")
+        return 1
+    if rc:
+        log(f"WARNING: humbackup's installer exited with {rc}" + (f"; {have} stays in place" if have else ""))
+    return rc
+
+
+def ask_secret(prompt: str) -> str:
+    try:
+        return getpass.getpass(prompt + ": ")
+    except EOFError:
+        return ""
+
+
+def listening_ports(proc: Path = Path("/proc/net")) -> set:
+    """TCP ports something listens on (any address)."""
+    ports = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            lines = (proc / name).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) > 3 and f[3] == "0A":   # LISTEN
+                ports.add(int(f[1].rsplit(":", 1)[1], 16))
+    return ports
+
+
+def suggest_sections(services: list, isdir=os.path.isdir) -> list:
+    """(name, path) to offer: /etc, /home, /srv and /root, then service directories
+    outside those."""
+    out = [(n, p) for n, p in (("etc", "/etc"), ("home", "/home"), ("srv", "/srv"), ("root", "/root"))
+           if isdir(p)]
+    for s in services:
+        if s.path and isdir(s.path) and not any(is_under(s.path, p) for _, p in out):
+            out.append((clean_name(s.name, "service"), s.path))
+    return out
+
+
+def section_name(path: str, taken: set) -> str:
+    return unique_name(clean_name(os.path.basename(path.rstrip("/")) or "root", "data"), taken)
+
+
+def choose_sections(old: dict) -> list:
+    current = [s for s in (old or {}).get("sections") or [] if isinstance(s, dict)]
+    if current:
+        print("Current sections: " + ", ".join(
+            f"{s.get('name')} ({s.get('path') or s.get('db_type')})" for s in current))
+        if ask_yes("Keep them?", True):
+            return current
+    sections, taken = [], set()
+    print("\nWhat to back up. Each directory is a section: a backup chain of its own on the backup server.")
+    for name, path in suggest_sections(load_registry()):
+        if ask_yes(f"  {path}?", True):
+            name = unique_name(name, taken)
+            taken.add(name)
+            sections.append({"name": name, "type": "directory", "path": path})
+    while True:
+        path = ask("  Another directory (Enter when done)")
+        if not path:
+            break
+        if not path.startswith("/") or not os.path.isdir(path):
+            print("    Not an existing absolute directory.")
+            continue
+        name = section_name(path, taken)
+        taken.add(name)
+        sections.append({"name": name, "type": "directory", "path": os.path.normpath(path)})
+
+    ports = listening_ports()
+    for db, port in DB_PORTS.items():
+        if port not in ports:
+            continue
+        if not ask_yes(f"Something listens on port {port} ({db}). Dump and back up its databases?", False):
+            continue
+        user = ask(f"  {db} user", "postgres" if db == "postgresql" else "root")
+        password = ask_secret(f"  {db} password (Enter for none)")
+        name = unique_name(db, taken)
+        taken.add(name)
+        sections.append({"name": name, "type": "database", "db_type": db, "port": str(port),
+                         "db_dump_location": f"{BACKUP_DUMP_DIR}/{name}", "dump_format": "sql",
+                         "username": user, "password": password})
+    return sections
+
+
+def trust_host_key(server: str) -> bool:
+    """Put the backup server's host key in root's known_hosts after the admin
+    confirms its fingerprint. Backups run from a timer: an unknown key hangs them."""
+    keygen = shutil.which("ssh-keygen", path=SAFE_PATH)
+    if keygen and subprocess.run([keygen, "-F", server], capture_output=True).returncode == 0:
+        print(f"The host key of {server} is already trusted (known_hosts).")
+        return True
+    scan = shutil.which("ssh-keyscan", path=SAFE_PATH)
+    if not scan or not keygen:
+        print("ssh-keyscan or ssh-keygen is missing; add the host key to /root/.ssh/known_hosts by hand.")
+        return False
+    keys = subprocess.run([scan, "-T", "10", server], capture_output=True, text=True).stdout
+    if not keys.strip():
+        print(f"No host key from {server} (ssh-keyscan got no answer).")
+        return False
+    prints = subprocess.run([keygen, "-lf", "-"], input=keys, capture_output=True, text=True).stdout
+    print(f"\n{server} presents these host keys:\n" + "".join(f"  {l}\n" for l in prints.splitlines()))
+    if not ask_yes("Do they match the backup server's (compare with ssh-keygen -lf on it)?", False):
+        return False
+    os.makedirs("/root/.ssh", mode=0o700, exist_ok=True)
+    with open("/root/.ssh/known_hosts", "a") as f:
+        f.write(keys if keys.endswith("\n") else keys + "\n")
+    print("Added to /root/.ssh/known_hosts.")
+    return True
+
+
+def write_humbackup_config(path: Path, cfg: dict) -> None:
+    if path.exists():
+        backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d%H%M%S')}")
+        shutil.copy2(path, backup)
+        os.chmod(backup, 0o600)
+        print(f"The previous config is saved as {backup}")
+    tmp = path.with_name(path.name + ".new")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def apt_install(packages: list) -> bool:
+    if not packages:
+        return True
+    print(f"Installing {' '.join(packages)}", flush=True)
+    env = {"PATH": SAFE_PATH, "DEBIAN_FRONTEND": "noninteractive", "LANG": "C.UTF-8"}
+    return subprocess.run(["apt-get", "install", "-y", *packages], env=env).returncode == 0
+
+
+def setup_backup(source: Path, env: dict) -> int:
+    """The wizard: destination, authentication, host key, sections; writes
+    config.json, checks it against the backup server, then turns on the timer."""
+    prefix, config = find_humbackup(env)
+    if not prefix:
+        if install_humbackup(source, env, systemd=False) or not find_humbackup(read_env())[0]:
+            return 1
+        prefix, config = find_humbackup(read_env())
+    path = Path(config or f"{prefix}/config.json")
+    state, old, _ = read_humbackup_config(path)
+    old = old if state in ("configured", "invalid") and old else {}
+    host = env.get("HOST_NAME") or socket.gethostname().split(".")[0]
+
+    print("\n=== Backup setup ===")
+    print("Humbackup sends each section to sftp://<account>@<backup server>/<section> every night.")
+    if old:
+        print(f"This replaces {path}; the current one is kept next to it.")
+    while True:
+        server = ask("Backup server (host name)", str(old.get("backup_server_address") or env.get("BACKUP_SERVER", "")))
+        if server and HOSTNAME_RE.match(server) and server not in PLACEHOLDER_SERVERS:
+            break
+        print("  A host name, please.")
+    while True:
+        account = ask("Account on the backup server", str(old.get("backup_server_user") or host))
+        if ACCOUNT_RE.match(account):
+            break
+        print("  Letters, digits, '.', '_' and '-' only.")
+
+    cfg = json.loads((source / "config.json.example").read_text())
+    cfg.update(old)
+    cfg["backup_server_address"], cfg["backup_server_user"] = server, account
+    keys = ask_yes("Log in with an SSH key (recommended; otherwise a password)?",
+                   old.get("ssh_authentication_method", "pre-shared keys") != "password")
+    if keys:
+        key = str(old.get("ssh_identity_file") or "")
+        if not key or not os.path.isfile(key):
+            key = BACKUP_SSH_KEY
+        if not os.path.isfile(key):
+            os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"humbackup@{host}", "-f", key],
+                           check=True)
+        pub = Path(key + ".pub").read_text().strip() if os.path.isfile(key + ".pub") else ""
+        print(f"\nAdd this public key to ~{account}/.ssh/authorized_keys on {server}:\n\n  {pub}\n")
+        input("Press Enter when it is there ")
+        cfg.update(ssh_authentication_method="pre-shared keys", ssh_identity_file=key, ssh_password="")
+    else:
+        password = ask_secret(f"Password of {account}@{server}") or str(old.get("ssh_password") or "")
+        cfg.update(ssh_authentication_method="password", ssh_password=password)
+    trust_host_key(server)
+
+    cfg["sections"] = choose_sections(old)
+    if not cfg["sections"]:
+        print("No sections: nothing saved.")
+        return 1
+    # Blackbox watches the backups now; mail only if it was set up before.
+    if not old:
+        cfg.setdefault("email", {})["enabled"] = False
+
+    write_humbackup_config(path, cfg)
+    print(f"Saved {path} (mode 600).")
+    os.makedirs(DUPLICITY_CACHE, mode=0o700, exist_ok=True)
+    for sec in cfg["sections"]:
+        if sec.get("type") == "database" and sec.get("db_dump_location"):
+            os.makedirs(sec["db_dump_location"], mode=0o700, exist_ok=True)
+
+    need = []
+    for sec in cfg["sections"]:
+        tool, package = DB_CLIENT.get(sec.get("db_type"), (None, None))
+        if tool and not shutil.which(tool, path=SAFE_PATH) and package not in need:
+            need.append(package)
+    if subprocess.run(["/usr/bin/python3", "-c", "import paramiko"], capture_output=True).returncode:
+        need.append("python3-paramiko")   # for check --online
+    apt_install(need)
+
+    print("\nChecking the configuration and the backup server (backup.py check --online):\n")
+    rc, _ = run_humbackup_check(prefix, str(path), online=True, show=True)
+    if rc:
+        print("The check found errors. The config is saved but the nightly timer stays off:"
+              " fix them, then T in this menu.")
+        return 1
+    # The installer writes and enables humbackup.service and .timer.
+    if install_humbackup(source, read_env(), systemd=True, force=True):
+        return 1
+    print("Backups are on: humbackup.timer runs them nightly between 00:00 and 04:00.")
+    if ask_yes("Start the first backup now (in the background; a first full backup can take hours)?", False):
+        subprocess.run(["systemctl", "start", "--no-block", HUMBACKUP_UNIT])
+        print("Started. Follow it with: journalctl -u humbackup -f")
+    return 0
+
+
+def print_backup_summary(st: dict) -> None:
+    text = {
+        "none": "turned off for this server",
+        "not_installed": "humbackup is not installed",
+        "not_configured": "installed, not set up yet",
+        "invalid": "set up, but the configuration has errors",
+        "configured": "on" if st.get("timer") == "active" else "set up, but the nightly timer is off",
+    }.get(st.get("state"), st.get("state") or "unknown")
+    print(f"Backups: {text}" + (f" (humbackup {st['version']})" if st.get("version") else ""))
+    if st.get("detail"):
+        print(f"  {st['detail']}")
+    if st.get("state") in ("configured", "invalid"):
+        print(f"  Nightly timer: {st.get('timer')}" + ("; a backup is running now" if st.get("running") else ""))
+        if st.get("service_result") not in ("", "success", None):
+            print(f"  The last run failed ({st['service_result']}): journalctl -u humbackup")
+        for sec in st.get("sections", []):
+            when = sec.get("last_backup")
+            age = f"{(time.time() - when) / 86400:.1f} days ago" if when else "never"
+            extra = f", restore test {sec['restore_test']}" if sec.get("restore_test") else ""
+            print(f"  {sec['name']:<16} last good backup {age}, last result {sec.get('last_result') or '-'}{extra}")
+
+
+def turn_backups_off(st: dict) -> bool:
+    if st.get("timer") == "active":
+        print("Humbackup's nightly timer is on. Turning backups off for blackbox also stops the backups.")
+        if not ask_yes("Disable humbackup.timer (config.json and the backups made are kept)?", False):
+            return False
+        subprocess.run(["systemctl", "disable", "--now", HUMBACKUP_TIMER])
+    set_env_value("BACKUP", "none")
+    print("Turned off. Blackbox shows this server as not backed up, on purpose.")
+    return True
+
+
+def turn_backups_on(source: Path) -> None:
+    set_env_value("BACKUP", "auto")
+    env = read_env()
+    install_humbackup(source, env)
+    prefix, config = find_humbackup(env)
+    if prefix and read_humbackup_config(config)[0] == "configured" and (UNIT_DIR / HUMBACKUP_TIMER).exists():
+        subprocess.run(["systemctl", "enable", "--now", HUMBACKUP_TIMER])
+        print("Turned on again, with the configuration that was there.")
+
+
+def cmd_backup(args) -> int:
+    source = Path(args.source)
+    while True:
+        st = collect_backup_status(read_env(), previous=previous_backup_status())
+        print()
+        print_backup_summary(st)
+        state = st["state"]
+        options = {"q": "Back"}
+        if state == "none":
+            options = {"o": "Turn backups on", **options}
+        else:
+            if state == "configured":
+                options = {"s": "Status (backup.py status)", "c": "Check the config and the backup server",
+                           "r": "Run a backup now (in the background)", "n": "Set up again (new destination or sections)",
+                           **options}
+                if st.get("timer") != "active":
+                    options = {"t": "Check, then turn on the nightly timer", **options}
+            elif state == "invalid":
+                options = {"c": "Check the config and the backup server", "n": "Set up again", **options}
+            elif state == "not_installed":
+                options = {"i": "Install humbackup", **options}
+            else:
+                options = {"n": "Set up backups", **options}
+            options = {**{k: v for k, v in options.items() if k != "q"}, "o": "Turn backups off for this server",
+                       "q": "Back"}
+        print()
+        for k, v in options.items():
+            print(f"  [{k.upper()}] {v}")
+        choice = ask("Choice").lower()
+        if choice not in options or choice == "q":
+            return 0
+        env = read_env()
+        prefix, config = find_humbackup(env)
+        if choice == "o" and state == "none":
+            turn_backups_on(source)
+        elif choice == "o":
+            turn_backups_off(st)
+        elif choice == "i":
+            install_humbackup(source, env)
+        elif choice == "n":
+            setup_backup(source, env)
+        elif choice == "s":
+            subprocess.run(["/usr/bin/python3", f"{prefix}/backup.py", "--config", config, "status"], cwd=prefix)
+        elif choice == "c":
+            run_humbackup_check(prefix, config, online=True, show=True)
+        elif choice == "t":
+            if run_humbackup_check(prefix, config, online=True, show=True)[0]:
+                print("The check found errors; the timer stays off.")
+            elif not install_humbackup(source, env, systemd=True, force=True):
+                print("Backups are on: humbackup.timer runs them nightly between 00:00 and 04:00.")
+        elif choice == "r":
+            subprocess.run(["systemctl", "start", "--no-block", HUMBACKUP_UNIT])
+            print("Started. Follow it with: journalctl -u humbackup -f")
+        # Blackbox sees the change within a minute.
+        cmd_backup_status(SimpleArgs())
+
+
+class SimpleArgs:
+    verbose = False
+
+
+def cmd_backup_install(args) -> int:
+    env = read_env()
+    if env.get("BACKUP", "auto") == "none":
+        log("Backups are turned off for this server (BACKUP=none); humbackup left as it is")
+        return 0
+    return install_humbackup(Path(args.source), env)
 
 
 def main() -> int:
@@ -1588,8 +2327,16 @@ def main() -> int:
     sub.add_parser("gpu-check", help="exit 0 if nvidia-smi works here").set_defaults(func=cmd_gpu_check)
     sub.add_parser("gpu-exporter", help="serve NVIDIA GPU metrics on 127.0.0.1 for Vector").set_defaults(
         func=cmd_gpu_exporter)
-    sub.add_parser("hostinfo", help="print OS and pending-reboot metrics for Vector").set_defaults(
+    sub.add_parser("hostinfo", help="print OS, pending-reboot and backup metrics for Vector").set_defaults(
         func=cmd_hostinfo)
+    p = sub.add_parser("backup-status", help="summarise humbackup's state for hostinfo")
+    p.add_argument("-v", "--verbose", action="store_true", help="also print the summary")
+    p.set_defaults(func=cmd_backup_status)
+    for name, func, text in (("backup-install", cmd_backup_install, "install or upgrade humbackup"),
+                             ("backup", cmd_backup, "backups: status, setup, turn off (interactive)")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--source", required=True, help="humbackup/ in the agents checkout")
+        p.set_defaults(func=func)
     args = parser.parse_args()
     return args.func(args)
 

@@ -10,6 +10,10 @@ Client side of the blackbox monitoring stack. One install per server sends:
 | NVIDIA GPU load, VRAM, temperature, power (only where `nvidia-smi` works) | Prometheus remote write | `humlab-gpu.service`, scraped by Vector |
 | Operating system and version, kernel, whether a reboot is pending | Prometheus remote write | `humlab-agents hostinfo`, run by Vector every minute |
 | SBOM per container image, daily | Dependency-Track | Syft |
+| Backup state: last good backup per section, failures, restore tests | Prometheus remote write | `humlab-backup-status.timer`, then `humlab-agents hostinfo` |
+
+The agents also install and upgrade [Humbackup](humbackup/README.md), the
+nightly backups, and report how they go; see [Backups](#backups-humbackup).
 
 Some log lines are never sent: kernel firewall drops (`[UFW BLOCK]`), container
 healthcheck requests (`GET /health`, `/healthz`, `/is_alive`, `/ping`, curl
@@ -46,6 +50,7 @@ users' accounts.
 | `humlab-inventory.timer` (every 2 min) | root | List running containers, to map them to services. Switches to the owning user for rootless Podman. |
 | `humlab-discover.timer` (nightly, 23:30) | root | Register new services and unregister long-gone ones (next section). |
 | `humlab-sbom.timer` (daily) | root, dropping privileges | Saves each image as its owner (rootless Podman) or as root (Docker, rootful Podman), and runs Syft as the owner or as `humlab-sbom`. |
+| `humlab-backup-status.timer` (every 5 min) | root | Read humbackup's config and status file, and write a summary without secrets for `hostinfo` (next section). |
 | `humlab-gpu.service` (only with an NVIDIA GPU) | a dynamic user | Run `nvidia-smi` and serve the numbers on `127.0.0.1:9739`. The only agent that opens `/dev/nvidia*`; Vector keeps `PrivateDevices=yes`. |
 
 **Operating system and pending reboots.** Vector runs `humlab-agents hostinfo`
@@ -152,6 +157,7 @@ wizard:
   [E] Enroll with a new key
   [C] Check the connections to blackbox
   [S] Scan images and upload SBOMs now
+  [B] Backups: status, set up, turn off
   [U] Update the agents from this checkout (after git pull)
   [W] Run the whole setup wizard again
   [X] Uninstall
@@ -262,6 +268,89 @@ Containers that belong to no registered service are still logged and measured,
 under their container name (logs) or `service="unregistered"` (metrics), and get
 no SBOM.
 
+## Backups (humbackup)
+
+Humbackup is bundled in `humbackup/` (a git subtree of the humbackup
+repository). Install and update (`sudo ./install.sh update`, so also
+`update-agents.sh`) install it, or upgrade it when the bundled version is
+newer, with its own installer, unattended. They never fail on its account: the
+agents are installed either way, and blackbox shows what state the backups
+are in.
+
+- **Already installed** (in `/opt/humbackup`, `/home/humbackup`,
+  `/usr/local/humbackup`, or wherever `humbackup.service` points): upgraded in
+  place. Its installer migrates `config.json` (the original is kept as
+  `config.json.bak-<time>`), retires 1.x cron entries once the systemd timer
+  runs, and refuses to run during a backup; the agent update then warns and the
+  next one tries again. A server whose unit reads a config outside the install
+  directory (`/etc/humbackup/config.json`) is left alone with a warning, since
+  the installer would point the unit at `<prefix>/config.json`.
+- **Not installed**: installed in `/opt/humbackup`, idle: no timer, so nothing
+  runs until it is set up. Blackbox shows "not set up".
+- **No apt-get** (RPM systems): not installed; blackbox shows "not installed".
+
+**Setting up** (menu **B**, then **N**) asks for:
+
+1. The backup server and the account on it (default: the server's name).
+   Backups go to `sftp://<account>@<server>/<section>`.
+2. An SSH key (made as `/root/.ssh/humbackup_ed25519` and printed, to add to
+   the account's `authorized_keys`), or a password.
+3. The server's host key: shown by fingerprint and added to root's
+   `known_hosts` once you confirm it. Backups run from a timer, so an unknown
+   key would make them hang.
+4. What to back up: `/etc`, `/home`, `/srv` and `/root`, then each registered
+   service's directory outside those, then any other directory. A PostgreSQL
+   or MySQL server listening on its usual port is offered as a database
+   section (dumped to `/var/backups/humbackup/<name>`; the client tools are
+   installed if missing).
+
+It writes `config.json` (mode 600; the old one is kept), runs
+`backup.py check --online`, and only when that passes installs and starts
+`humbackup.timer` (nightly, 00:00 to 04:00). If the check fails, fix the cause
+and choose **T** to check again and turn the timer on. Mail notifications stay
+off unless they were set up before: blackbox watches the backups. Everything
+else (intervals, retention, the restore test) has humbackup's defaults; edit
+`config.json` for more and check it with **C**.
+
+**Turning backups off** (**B**, then **O**) sets `BACKUP=none` in
+`agents.env`, after disabling `humbackup.timer` if it runs (the config and the
+backups already made are kept). Blackbox then shows the server as not backed
+up on purpose instead of warning. **O** again turns them back on.
+
+**What blackbox gets.** Humbackup's `config.json` is root-only and holds
+passwords, so `humlab-backup-status.timer` (root) reads it with the status file
+every 5 minutes and writes `/var/lib/humlab-agents/backup.json`: states, times,
+intervals and section names, no addresses, paths or secrets. It runs
+`backup.py check` again when the config or humbackup changes, and daily.
+`hostinfo` sends:
+
+| Metric | Labels | |
+|---|---|---|
+| `host_backup_info` | `state`, `version`, `timer` | 1. `state`: `configured`, `invalid` (check errors), `not_configured`, `not_installed`, `none` (turned off), `unknown` (no summary for an hour) |
+| `host_backup_run_failed` | | 1 when `humbackup.service` last failed |
+| `host_backup_running` | | 1 while a backup runs |
+| `host_backup_last_run_timestamp_seconds` | | Last completed run |
+| `host_backup_config_errors` | | Errors `backup.py check` reports |
+| `host_backup_section_info` | `section`, `type` | 1 per section |
+| `host_backup_section_last_success_timestamp_seconds` | `section` | Last good backup |
+| `host_backup_section_last_full_timestamp_seconds` | `section` | Last full backup |
+| `host_backup_section_ok` | `section` | 1 if the last attempt succeeded, 0 if it failed |
+| `host_backup_section_interval_seconds`, `_full_interval_seconds`, `_grace_seconds` | `section` | The section's schedule (months count as 30.4 days) |
+| `host_backup_section_restore_test_info` | `section`, `result` | Last restore test: `ok`, `warning` or `error` |
+| `host_backup_section_restore_test_timestamp_seconds` | `section` | When it ran |
+
+A server whose agent predates this sends none of them, and blackbox says so.
+
+**A new humbackup release** goes into this repository with:
+
+```bash
+git subtree pull --prefix humbackup https://github.com/humlab/humbackup v<version>
+```
+
+The import kept humbackup's history; keep pulling without `--squash`, since
+mixing the two confuses later pulls. Change humbackup in its own repository,
+not here. The next `update` on each server installs the new version.
+
 ## What the data looks like
 
 Log documents follow the blackbox client guide: `@timestamp`, `host.name`,
@@ -307,12 +396,14 @@ journalctl -u humlab-vector -f              # agent log
 
 | File | Contents |
 |---|---|
-| `/etc/humlab-agents/agents.env` | Server name, endpoints, host-log filter, service discovery. Run `sudo ./install.sh update` after editing. |
+| `/etc/humlab-agents/agents.env` | Server name, endpoints, host-log filter, service discovery, `BACKUP` (auto or none) and `HUMBACKUP_PREFIX`. Run `sudo ./install.sh update` after editing. |
 | `/etc/humlab-agents/services.conf` | Service registry |
 | `/etc/humlab-agents/ignored.conf` | Services automatic discovery leaves alone |
 | `/etc/humlab-agents/secrets/` | Passwords and API key from enrollment (root only) |
 | `/etc/humlab-agents/vector/` | Rendered Vector config |
 | `/var/lib/humlab-agents/inventory.csv` | Container to service map, with the uid whose runtime runs each container |
+| `/var/lib/humlab-agents/backup.json` | Humbackup's state, without secrets, for `hostinfo` |
+| `/opt/humbackup/` | Humbackup: `config.json` (root only), `backup.py`; its log is in `/var/log/humbackup/` |
 | `/var/lib/humlab-vector/` | Journal position and disk buffers (up to about 1.3 GB); private to `humlab-vector` (mode 0700) |
 
 When blackbox is unreachable, Vector buffers to disk and catches up afterwards.
@@ -342,4 +433,5 @@ vector/docker-logs.yaml Docker API log source, only when chosen
 vector/tests/           unit tests for the log transforms: vector/tests/run.sh [path/to/vector]
 tests/                  tests for the agent: python3 -m unittest discover -s tests
 systemd/                units and timers
+humbackup/              humbackup, the backup system (git subtree of github.com/humlab/humbackup)
 ```

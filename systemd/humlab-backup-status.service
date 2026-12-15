@@ -1,0 +1,23 @@
+[Unit]
+Description=Humlab agents: summarise humbackup's state for blackbox
+Documentation=https://github.com/humlab/humlab-service-agents
+
+[Service]
+Type=oneshot
+# Root, because humbackup's config.json is root-only (it holds passwords). Writes
+# /var/lib/humlab-agents/backup.json without secrets or paths, which
+# `humlab-agents hostinfo` (run by Vector as humlab-vector) turns into the
+# host_backup_* metrics. Runs `backup.py check` when the config changed, and daily.
+ExecStart=/usr/local/bin/humlab-agents backup-status
+Nice=10
+StateDirectory=humlab-agents
+StateDirectoryMode=0755
+TimeoutStartSec=10min
+MemoryMax=256M
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
