@@ -570,6 +570,40 @@ class Backup(unittest.TestCase):
         self.assertIn({"state": "none", "version": "", "timer": ""},
                       [e["metric"].get("tags") for e in ev if e["metric"]["name"] == "host_backup_info"])
 
+    def test_history_sync_only_where_humbackup_has_it(self):
+        self.install("4.3.0")
+        with mock.patch.object(ha.subprocess, "run") as run:
+            self.assertEqual(ha.sync_backup_history(str(self.prefix), "/x/config.json"), 0)
+        run.assert_not_called()
+        (self.prefix / "backup.py").write_text('VERSION = "4.4.0"\n# sync-status\n')
+        with mock.patch.object(ha.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ha.sync_backup_history(str(self.prefix), "/x/config.json"), 1)
+        self.assertEqual(run.call_args.args[0][-3:], ["--config", "/x/config.json", "sync-status"])
+
+    def test_install_syncs_history_of_a_configured_server(self):
+        source = self.dir / "src"
+        source.mkdir()
+        (source / "backup.py").write_text('VERSION = "4.4.0"\n')
+        self.install("1.x")
+        self.config()
+        with mock.patch.object(ha, "find_humbackup", return_value=(str(self.prefix), "")), \
+                mock.patch.object(ha.shutil, "which", return_value="/usr/bin/apt-get"), \
+                mock.patch.object(ha, "UNIT_DIR", self.units), \
+                mock.patch.object(ha, "set_env_value"), \
+                mock.patch.object(ha.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
+                mock.patch.object(ha, "sync_backup_history", return_value=0) as sync, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ha.install_humbackup(source, {}), 0)
+            self.assertEqual(run.call_args.kwargs["env"]["INSTALL_SYSTEMD"], "Y")
+            sync.assert_called_once_with(str(self.prefix), f"{self.prefix}/config.json")
+            # Not set up: no timer, nothing to sync.
+            (self.prefix / "config.json").unlink()
+            sync.reset_mock()
+            self.assertEqual(ha.install_humbackup(source, {}, force=True), 0)
+            self.assertEqual(run.call_args.kwargs["env"]["INSTALL_SYSTEMD"], "n")
+            sync.assert_not_called()
+
     def test_set_env_value(self):
         env = self.dir / "agents.env"
         env.write_text("# c\nHOST_NAME=web-01\nBACKUP=auto\n")

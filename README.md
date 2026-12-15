@@ -282,7 +282,10 @@ are in.
   place. Its installer migrates `config.json` (the original is kept as
   `config.json.bak-<time>`), retires 1.x cron entries once the systemd timer
   runs, and refuses to run during a backup; the agent update then warns and the
-  next one tries again. A server whose unit reads a config outside the install
+  next one tries again. Then `backup.py sync-status` (humbackup 4.4.0 and
+  later) reads each section's last full and last backup from the backup server
+  where humbackup has no record of them (1.x kept none), so blackbox shows the
+  real history at once instead of "never". **H** in menu **B** does it by hand. A server whose unit reads a config outside the install
   directory (`/etc/humbackup/config.json`) is left alone with a warning, since
   the installer would point the unit at `<prefix>/config.json`.
 - **Not installed**: installed in `/opt/humbackup`, idle: no timer, so nothing

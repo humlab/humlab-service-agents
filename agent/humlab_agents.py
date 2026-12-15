@@ -1969,7 +1969,36 @@ def install_humbackup(source: Path, env: dict, systemd=None, pg: bool = False, m
         log(f"WARNING: could not run humbackup's installer: {e.strerror}")
         return 1
     if rc:
-        log(f"WARNING: humbackup's installer exited with {rc}" + (f"; {have} stays in place" if have else ""))
+        log(f"WARNING: humbackup's installer exited with {rc} (see above); the next update runs it again")
+        return rc
+    config = f"{prefix}/config.json"
+    if read_humbackup_config(config)[0] == "configured":
+        sync_backup_history(prefix, config)
+    return 0
+
+
+def sync_backup_history(prefix: str, config: str) -> int:
+    """`backup.py sync-status`: fill in humbackup's status file from the backups on
+    the server, where it has no history (after a 1.x upgrade or a reinstall), so
+    blackbox shows the real last backups at once. Only in humbackup 4.4.0 and
+    later; 0 (nothing to do) for an older one."""
+    try:
+        if "sync-status" not in Path(prefix, "backup.py").read_text(errors="replace"):
+            return 0
+    except OSError:
+        return 0
+    log("Reading the backup history from the backup server (backup.py sync-status)")
+    sys.stdout.flush()
+    try:
+        rc = subprocess.run(["/usr/bin/python3", f"{prefix}/backup.py", "--config", config, "sync-status"],
+                            cwd=prefix, stdin=subprocess.DEVNULL, timeout=1800).returncode
+    except subprocess.TimeoutExpired:
+        rc = 1
+    except OSError as e:
+        log(f"WARNING: could not run backup.py sync-status: {e.strerror}")
+        return 1
+    if rc:
+        log("WARNING: the history could not be read for every section; the next backup run tries again.")
     return rc
 
 
@@ -2247,6 +2276,8 @@ def cmd_backup(args) -> int:
                 options = {"s": "Status (backup.py status)", "c": "Check the config and the backup server",
                            "r": "Run a backup now (in the background)", "n": "Set up again (new destination or sections)",
                            **options}
+                options = {**{k: v for k, v in options.items() if k != "q"},
+                           "h": "Read the backup history from the backup server", "q": "Back"}
                 if st.get("timer") != "active":
                     options = {"t": "Check, then turn on the nightly timer", **options}
             elif state == "invalid":
@@ -2282,6 +2313,8 @@ def cmd_backup(args) -> int:
                 print("The check found errors; the timer stays off.")
             elif not install_humbackup(source, env, systemd=True, force=True):
                 print("Backups are on: humbackup.timer runs them nightly between 00:00 and 04:00.")
+        elif choice == "h":
+            sync_backup_history(prefix, config)
         elif choice == "r":
             subprocess.run(["systemctl", "start", "--no-block", HUMBACKUP_UNIT])
             print("Started. Follow it with: journalctl -u humbackup -f")
