@@ -1,0 +1,30 @@
+[Unit]
+Description=Humlab agents: bring Dependency-Track up to date with the running containers
+Documentation=https://github.com/humlab/humlab-service-agents
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Started by humlab-inventory (every 2 minutes) when an image changed, a
+# container is new, or one stopped: scans only those, and deactivates the
+# projects of containers that stopped. humlab-sbom.service does the daily full
+# run; the two never run at once (a lock in humlab_agents.py).
+# Root orchestrates; images are saved and scanned as their owner (rootless
+# Podman) or as humlab-sbom (Docker, rootful Podman). See humlab_agents.py.
+EnvironmentFile=/etc/humlab-agents/agents.env
+ExecStart=/usr/local/bin/humlab-agents sbom --changed
+TimeoutStartSec=4h
+Nice=15
+IOSchedulingClass=idle
+# No PrivateTmp: rootless Podman joins the owner's existing mount namespace
+# and would not see a private /var/tmp. Temp dirs are 0700, per scan.
+MemoryHigh=3G
+MemoryMax=6G
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native

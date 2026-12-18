@@ -138,10 +138,178 @@ class Inventory(unittest.TestCase):
                 mock.patch.object(ha, "load_registry", return_value=[svc]), \
                 mock.patch.object(ha, "attach_containers"), \
                 contextlib.redirect_stderr(io.StringIO()):
-            ha.cmd_inventory(argparse.Namespace(no_reload=True))
+            ha.cmd_inventory(argparse.Namespace(no_reload=True, no_trigger=True))
         self.assertEqual(inventory.read_text().splitlines(),
                          ["container_id,container_name,service,image,owner_uid",
                           f"{'1' * 64},web-1,web,nginx,{me.pw_uid}"])
+
+
+class SbomLifecycle(unittest.TestCase):
+    """Dependency-Track shows only what runs: changed images are scanned again,
+    and the projects of stopped containers are deactivated."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        for name, value in (("SBOM_STATE", d / "sbom-state.json"), ("SBOM_DIR", d / "sbom"),
+                            ("SBOM_LOCK", d / "sbom.lock"), ("DT_KEY_FILE", d / "dtrack.apikey")):
+            patcher = mock.patch.object(ha, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        ha.DT_KEY_FILE.write_text("key")
+        self.svc = ha.Service("web", "compose", "podman", "alice", "/srv/web")
+        self.containers = [self.container("web-app-1", "sha256:aaa")]
+        self.uploads = []
+        self.now = 1_000_000.0
+
+    @staticmethod
+    def container(name, image_id):
+        return {"id": name, "name": name, "image": f"example/{name}:1", "image_id": image_id,
+                "labels": {"com.docker.compose.project": "web"}}
+
+    def attach(self, services, listed=None, failed=None):
+        for s in services:
+            s.containers = list(self.containers) if s.name == "web" else []
+
+    def upload(self, name, version, bom, tags, parent=None, active=None, create=True):
+        self.uploads.append({"name": name, "bom": bom, "active": active, "create": create})
+        if "/" not in name:
+            raise RuntimeError("HTTP 400: BOM cannot be uploaded to a collection project.")
+
+    def run_sbom(self, changed=False):
+        dt = mock.Mock(upload=self.upload)
+        with mock.patch.object(ha, "load_registry", return_value=[self.svc]), \
+                mock.patch.object(ha, "attach_containers", side_effect=self.attach), \
+                mock.patch.object(ha, "scan_image", side_effect=lambda svc, c: {"components": [c["image_id"]]}), \
+                mock.patch.object(ha, "DependencyTrack", return_value=dt), \
+                mock.patch.object(ha.time, "time", return_value=self.now), \
+                mock.patch.dict(os.environ, {"DT_URL": "http://dt", "HOST_NAME": "srv1"}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return ha.cmd_sbom(argparse.Namespace(service=[], changed=changed))
+
+    def children(self):
+        return [u for u in self.uploads if "/" in u["name"]]
+
+    def test_upload_makes_the_project_active(self):
+        self.assertEqual(self.run_sbom(), 0)
+        self.assertEqual([(u["name"], u["active"]) for u in self.children()], [("web/web-app-1", True)])
+
+    def test_quick_run_skips_unchanged_images_and_rescans_changed_ones(self):
+        self.run_sbom()
+        self.uploads.clear()
+        self.run_sbom(changed=True)
+        self.assertEqual(self.children(), [])
+        self.containers = [self.container("web-app-1", "sha256:bbb")]
+        self.run_sbom(changed=True)
+        self.assertEqual([u["bom"] for u in self.children()], [{"components": ["sha256:bbb"]}])
+
+    def test_stopped_container_is_deactivated_with_its_last_bom(self):
+        self.run_sbom()
+        self.containers = []
+        self.uploads.clear()
+        self.run_sbom(changed=True)            # noted as missing
+        self.assertEqual(self.children(), [])
+        self.now += ha.SBOM_RETIRE_AFTER - 60
+        self.run_sbom(changed=True)            # still within the grace period
+        self.assertEqual(self.children(), [])
+        self.now += 120
+        self.run_sbom(changed=True)
+        self.assertEqual(self.children(), [{"name": "web/web-app-1", "bom": {"components": ["sha256:aaa"]},
+                                            "active": False, "create": False}])
+        self.assertFalse(ha.load_sbom_state()["web/web-app-1"]["active"])
+
+    def test_container_back_within_grace_period_is_not_deactivated(self):
+        self.run_sbom()
+        saved = self.containers
+        self.containers = []
+        self.run_sbom(changed=True)
+        self.containers = saved
+        self.run_sbom(changed=True)
+        self.containers = []
+        self.now += ha.SBOM_RETIRE_AFTER + 60
+        self.uploads.clear()
+        self.run_sbom(changed=True)            # missing anew: the clock restarts
+        self.assertEqual(self.children(), [])
+
+    def test_deactivated_project_is_reactivated_when_it_runs_again(self):
+        self.run_sbom()
+        saved = self.containers
+        self.containers = []
+        self.run_sbom(changed=True)
+        self.now += ha.SBOM_RETIRE_AFTER + 60
+        self.run_sbom(changed=True)
+        self.containers = saved
+        self.uploads.clear()
+        self.run_sbom(changed=True)
+        self.assertEqual([(u["name"], u["active"]) for u in self.children()], [("web/web-app-1", True)])
+
+    def test_unlistable_runtime_deactivates_nothing(self):
+        self.run_sbom()
+        self.containers = []
+        state = ha.load_sbom_state()
+        plan = ha.sbom_plan(state, {}, {("podman", "alice")}, self.now + 10 ** 6, changed_only=True)
+        self.assertEqual(plan, {"scan": [], "back": [], "missing": [], "retire": []})
+
+    def test_run_for_some_services_deactivates_nothing(self):
+        self.run_sbom()
+        state = ha.load_sbom_state()
+        state["web/web-app-1"]["missing_since"] = 1
+        plan = ha.sbom_plan(state, {}, set(), self.now, services=["other"])
+        self.assertEqual(plan["retire"], [])
+
+    def test_failed_scan_is_not_retried_at_once_by_quick_runs(self):
+        with mock.patch.object(ha, "scan_image", side_effect=RuntimeError("syft failed")):
+            dt = mock.Mock(upload=self.upload)
+            with mock.patch.object(ha, "load_registry", return_value=[self.svc]), \
+                    mock.patch.object(ha, "attach_containers", side_effect=self.attach), \
+                    mock.patch.object(ha, "DependencyTrack", return_value=dt), \
+                    mock.patch.object(ha.time, "time", return_value=self.now), \
+                    mock.patch.dict(os.environ, {"DT_URL": "http://dt", "HOST_NAME": "srv1"}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ha.cmd_sbom(argparse.Namespace(service=[], changed=True)), 1)
+        self.attach([self.svc])
+        current = ha.sbom_current([self.svc])
+        state = ha.load_sbom_state()
+        self.assertEqual(ha.sbom_plan(state, current, set(), self.now + 60, changed_only=True)["scan"], [])
+        later = self.now + ha.SBOM_RETRY_AFTER + 1
+        self.assertEqual(ha.sbom_plan(state, current, set(), later, changed_only=True)["scan"], ["web/web-app-1"])
+
+    def test_image_projects_pick_the_same_image_every_time(self):
+        svc = ha.Service("lab", "quadlet", "podman", "alice", "/srv/lab")
+        a = {"id": "1", "name": "x1", "image": "example/nb:1", "image_id": "sha256:bbb", "labels": {}}
+        b = {"id": "2", "name": "x2", "image": "example/nb:2", "image_id": "sha256:aaa", "labels": {}}
+        for order in ([a, b], [b, a]):
+            svc.containers = order
+            self.assertEqual(ha.sbom_current([svc])["lab/image-nb"]["image"], "sha256:aaa")
+
+    def test_inventory_starts_a_quick_run_only_when_behind(self):
+        self.attach([self.svc])
+        with mock.patch.object(ha.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()):
+            ha.trigger_sbom([self.svc], set())
+        self.assertEqual(run.call_args.args[0], ["systemctl", "start", "--no-block", ha.SBOM_CHANGED_UNIT])
+        self.run_sbom()
+        self.attach([self.svc])
+        with mock.patch.object(ha.subprocess, "run") as run, \
+                mock.patch.object(ha.time, "time", return_value=self.now):
+            ha.trigger_sbom([self.svc], set())
+        run.assert_not_called()
+
+    def test_inventory_does_nothing_without_a_dependency_track_key(self):
+        ha.DT_KEY_FILE.unlink()
+        self.attach([self.svc])
+        with mock.patch.object(ha.subprocess, "run") as run:
+            ha.trigger_sbom([self.svc], set())
+        run.assert_not_called()
+
+    def test_upload_sends_is_active_and_no_auto_create_when_asked(self):
+        dt = ha.DependencyTrack("http://dt", "key")
+        with mock.patch.object(ha.urllib.request, "urlopen") as urlopen:
+            dt.upload("web/web-app-1", "srv1", {}, [], active=False, create=False)
+        body = urlopen.call_args.args[0].data.decode()
+        self.assertIn('name="isActive"\r\n\r\nfalse', body)
+        self.assertIn('name="autoCreate"\r\n\r\nfalse', body)
+        self.assertNotIn("projectTags", body)
 
 
 class RunAs(unittest.TestCase):

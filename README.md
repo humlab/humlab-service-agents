@@ -50,6 +50,7 @@ users' accounts.
 | `humlab-inventory.timer` (every 2 min) | root | List running containers, to map them to services. Switches to the owning user for rootless Podman. |
 | `humlab-discover.timer` (nightly, 23:30) | root | Register new services and unregister long-gone ones (next section). |
 | `humlab-sbom.timer` (daily) | root, dropping privileges | Saves each image as its owner (rootless Podman) or as root (Docker, rootful Podman), and runs Syft as the owner or as `humlab-sbom`. |
+| `humlab-sbom-changed.service` (started by inventory) | as `humlab-sbom.service` | The same, but only for new or changed images, and deactivates the projects of stopped containers. |
 | `humlab-backup-status.timer` (every 5 min) | root | Read humbackup's config and status file, and write a summary without secrets for `hostinfo` (next section). |
 | `humlab-gpu.service` (only with an NVIDIA GPU) | a dynamic user | Run `nvidia-smi` and serve the numbers on `127.0.0.1:9739`. The only agent that opens `/dev/nvidia*`; Vector keeps `PrivateDevices=yes`. |
 
@@ -386,6 +387,32 @@ names change, e.g. one per user session) are grouped by image instead:
 blackbox turns them into collection projects within 10 minutes, so their
 vulnerability and component counts are the totals of their containers.
 
+Dependency-Track shows what runs now. Every two minutes `humlab-inventory`
+compares the running containers with what was last uploaded
+(`/var/lib/humlab-agents/sbom-state.json`) and, when they differ, starts
+`humlab-sbom-changed.service`:
+
+- A new container, or one whose image changed (by image id), is scanned and
+  its project's BOM replaced within minutes, not at the next daily scan.
+- A container that has not been running for 30 minutes (stopped, removed,
+  renamed, or its service unregistered) has its project made inactive.
+  Inactive projects drop out of their service's totals, the portfolio and the
+  dashboard. The deactivation uploads the project's last BOM again (kept in
+  `/var/lib/humlab-agents/sbom/`), so its components and triage are still there
+  if the container comes back, and the project is made active again.
+- Blackbox makes a service project active while any of its containers is, and
+  inactive once all have been for 7 days (`SERVICE_RETIRE_DAYS` in
+  `enroll.env`). Dependency-Track creates no project under an inactive parent:
+  a service that comes back later with new container names logs "An inactive
+  Parent cannot be selected as parent" until the service project is made
+  active again (Projects, *Show inactive projects*, the project, *Active*).
+
+The daily run still scans everything, so each project's last BOM import shows
+the agent is alive. When a runtime's containers cannot be listed, nothing of
+that runtime is deactivated. Projects from before this version are not in the
+state file; on blackbox, `./enroll/enroll.sh dtrack-stale --days 3` lists the
+container projects whose SBOM is that old, and `--apply` deactivates them.
+
 ## Operating it
 
 ```bash
@@ -406,6 +433,7 @@ journalctl -u humlab-vector -f              # agent log
 | `/etc/humlab-agents/vector/` | Rendered Vector config |
 | `/var/lib/humlab-agents/inventory.csv` | Container to service map, with the uid whose runtime runs each container |
 | `/var/lib/humlab-agents/backup.json` | Humbackup's state, without secrets, for `hostinfo` |
+| `/var/lib/humlab-agents/sbom-state.json`, `sbom/` | What was uploaded to Dependency-Track, and each project's last BOM (root only) |
 | `/opt/humbackup/` | Humbackup: `config.json` (root only), `backup.py`; its log is in `/var/log/humbackup/` |
 | `/var/lib/humlab-vector/` | Journal position and disk buffers (up to about 1.3 GB); private to `humlab-vector` (mode 0700) |
 

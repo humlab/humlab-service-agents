@@ -181,7 +181,7 @@ transforms:
         # The agents' own discovery and SBOM runs are sent in full, so what they
         # registered, unregistered or uploaded shows up on blackbox.
         listed = unit != "" && (includes(split("@HOST_LOG_UNITS@", " "), unit) ||
-                                includes(["humlab-discover.service", "humlab-sbom.service"], unit))
+                                includes(["humlab-discover.service", "humlab-sbom.service", "humlab-sbom-changed.service"], unit))
         comm = to_string(._COMM) ?? ""
         # Authentication events, selected by the program that sent them: sudo,
         # su, login and the account tools log at notice or info from the user's

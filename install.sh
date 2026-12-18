@@ -52,6 +52,7 @@ CLI=/usr/local/bin/humlab-agents
 TIMERS=(humlab-inventory.timer humlab-sbom.timer humlab-discover.timer humlab-backup-status.timer)
 ENROLLED=0
 UNITS=(humlab-vector.service humlab-inventory.service humlab-inventory.timer humlab-sbom.service humlab-sbom.timer
+       humlab-sbom-changed.service
        humlab-discover.service humlab-discover.timer humlab-gpu.service
        humlab-backup-status.service humlab-backup-status.timer)
 BACKUP_STATUS=/var/lib/humlab-agents/backup.json
@@ -674,7 +675,7 @@ do_status() {
     [ -x "$CLI" ] && "$CLI" backup-status --verbose
     echo
     echo "Warnings from the last hour:"
-    journalctl --no-pager -p warning --since -1h -n 20 -u humlab-vector.service -u humlab-inventory.service -u humlab-sbom.service -u humlab-discover.service || true
+    journalctl --no-pager -p warning --since -1h -n 20 -u humlab-vector.service -u humlab-inventory.service -u humlab-sbom.service -u humlab-sbom-changed.service -u humlab-discover.service || true
 }
 
 do_uninstall() {

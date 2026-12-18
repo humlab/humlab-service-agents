@@ -7,6 +7,7 @@
   humlab-agents edit               Rename or unregister services, picked by number
   humlab-agents inventory          Map running containers to services for Vector
   humlab-agents sbom [SERVICE...]  Scan images with syft, upload to Dependency-Track
+  humlab-agents sbom --changed     Only what changed since the last scan (inventory starts it)
   humlab-agents render TPL ENV     Fill @NAME@ placeholders in TPL from ENV
   humlab-agents gpu-check          Exit 0 if nvidia-smi works here (install.sh)
   humlab-agents gpu-exporter       Serve NVIDIA GPU metrics on 127.0.0.1 for Vector
@@ -25,8 +26,11 @@ the user who owns it, and runs syft unprivileged. Standard library only.
 
 import argparse
 import configparser
+import fcntl
 import getpass
 import glob
+import gzip
+import hashlib
 import json
 import os
 import pwd
@@ -56,6 +60,21 @@ INVENTORY = Path(os.environ.get("HUMLAB_INVENTORY", "/var/lib/humlab-agents/inve
 BIN_DIR = Path(os.environ.get("HUMLAB_AGENTS_BIN", "/usr/local/lib/humlab-agents/bin"))
 SCAN_USER = "humlab-sbom"
 VECTOR_UNIT = "humlab-vector.service"
+# What the SBOM runs uploaded to Dependency-Track: per project, the image it was
+# scanned from and whether it is active. Next to it, the last BOM of each
+# project, uploaded again to deactivate it (Dependency-Track takes isActive only
+# with a BOM, and an empty one would throw away the project's triage).
+SBOM_STATE = Path(os.environ.get("HUMLAB_SBOM_STATE", "/var/lib/humlab-agents/sbom-state.json"))
+SBOM_DIR = SBOM_STATE.parent / "sbom"
+SBOM_LOCK = SBOM_STATE.parent / "sbom.lock"
+SBOM_CHANGED_UNIT = "humlab-sbom-changed.service"
+DT_KEY_FILE = CONF_DIR / "secrets" / "dtrack.apikey"
+# A container's project is deactivated after it has not been running for this
+# long, so a restart or a redeploy does not flip it off and on.
+SBOM_RETIRE_AFTER = 30 * 60
+# After a failed scan or upload, the same image is tried again by --changed runs
+# only after this long (the daily run always tries).
+SBOM_RETRY_AFTER = 3 * 3600
 
 COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 DEFAULT_ROOTS = ("/srv", "/home", "/data", "/data-spinn", "/opt")
@@ -304,9 +323,10 @@ def list_containers(runtime: str, owner: str) -> list:
             for c in json.loads(run_as(owner, ["docker", "inspect", *ids]).stdout)]
 
 
-def attach_containers(services: list, listed: dict = None) -> None:
+def attach_containers(services: list, listed: dict = None, failed: set = None) -> None:
     """Fill each service's .containers from its runtime, or from listed
     ((runtime, owner) -> containers, see running_containers) when given.
+    Each (runtime, owner) whose containers cannot be listed is added to failed.
 
     Compose services claim containers by their compose labels. A quadlet
     service claims the containers whose systemd unit comes from its directory
@@ -328,6 +348,8 @@ def attach_containers(services: list, listed: dict = None) -> None:
             except (RuntimeError, KeyError, subprocess.SubprocessError, OSError, ValueError) as e:
                 detail = getattr(e, "stderr", "") or e
                 log(f"WARNING: cannot list {runtime} containers for {owner}: {str(detail).strip()}")
+                if failed is not None:
+                    failed.add((runtime, owner))
                 continue
         compose = [s for s in group if s.deployment == "compose"]
         quadlet = [s for s in group if s.deployment == "quadlet"]
@@ -445,7 +467,33 @@ def systemd_projects(owner: str, containers: list) -> dict:
 
 def cmd_inventory(args) -> int:
     services = load_registry()
-    attach_containers(services)
+    failed = set()
+    attach_containers(services, failed=failed)
+    write_inventory(services, reload=not args.no_reload)
+    if not getattr(args, "no_trigger", False):
+        trigger_sbom(services, failed)
+    return 0
+
+
+def trigger_sbom(services: list, failed: set) -> None:
+    """Start a quick SBOM run (sbom --changed) when Dependency-Track is behind what
+    runs here: an image changed, a container is new, or one stopped. Without a
+    Dependency-Track key there is nothing to do."""
+    if not DT_KEY_FILE.is_file():
+        return
+    try:
+        state = load_sbom_state()
+    except (OSError, ValueError) as e:
+        log(f"WARNING: cannot read {SBOM_STATE}: {e}")
+        return
+    plan = sbom_plan(state, sbom_current(services), failed, time.time(), changed_only=True)
+    if any(plan.values()):
+        log("Dependency-Track is behind the running containers ("
+            + ", ".join(f"{len(v)} to {k}" for k, v in plan.items() if v) + "); starting " + SBOM_CHANGED_UNIT)
+        subprocess.run(["systemctl", "start", "--no-block", SBOM_CHANGED_UNIT], check=False)
+
+
+def write_inventory(services: list, reload: bool) -> None:
     # owner_uid: Vector accepts a registered container's journal lines only from
     # this user's runtime (anyone can run conmon and claim a container id).
     lines = ["container_id,container_name,service,image,owner_uid"]
@@ -458,17 +506,16 @@ def cmd_inventory(args) -> int:
             lines.append(",".join(csv_field(v) for v in (c["id"], c["name"], s.name, c["image"], uid)))
     content = "\n".join([lines[0]] + sorted(lines[1:])) + "\n"
     if INVENTORY.exists() and INVENTORY.read_text() == content:
-        return 0
+        return
     INVENTORY.parent.mkdir(parents=True, exist_ok=True)
     tmp = INVENTORY.with_suffix(".tmp")
     tmp.write_text(content)
     os.chmod(tmp, 0o644)
     os.replace(tmp, INVENTORY)
     log(f"Inventory updated: {len(lines) - 1} containers")
-    if not args.no_reload:
+    if reload:
         # Vector re-reads enrichment tables on reload (SIGHUP).
         subprocess.run(["systemctl", "try-reload-or-restart", VECTOR_UNIT], check=False)
-    return 0
 
 
 def csv_field(value: str) -> str:
@@ -485,17 +532,23 @@ class DependencyTrack:
         self.url = url.rstrip("/")
         self.api_key = api_key
 
-    def upload(self, name: str, version: str, bom: dict, tags: list, parent: tuple = None) -> None:
-        """Upload a BOM, creating the project (under parent) if needed.
+    def upload(self, name: str, version: str, bom: dict, tags: list, parent: tuple = None,
+               active: bool = None, create: bool = True) -> None:
+        """Upload a BOM, creating the project (under parent) if needed and create.
+        active, when given, makes the project active or inactive: Dependency-Track
+        leaves inactive projects out of its totals and its collections' sums.
 
         Multipart rather than Base64 in JSON, which Dependency-Track refuses above
         20 MB (a large image's BOM). Needs the API key permissions BOM_UPLOAD and
         PROJECT_CREATION_UPLOAD.
         """
-        fields = {"projectName": name, "projectVersion": version, "autoCreate": "true",
-                  "projectTags": ",".join(tags)}
+        fields = {"projectName": name, "projectVersion": version, "autoCreate": "true" if create else "false"}
+        if tags:
+            fields["projectTags"] = ",".join(tags)
         if parent:
             fields["parentName"], fields["parentVersion"] = parent
+        if active is not None:
+            fields["isActive"] = "true" if active else "false"
         boundary = "humlab-" + uuid.uuid4().hex
         parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
                  for k, v in fields.items()]
@@ -611,57 +664,231 @@ def sanitize_licenses(bom: dict) -> None:
             component.pop("licenses", None)
 
 
+def load_sbom_state() -> dict:
+    """project ("<service>/<child>") -> what was last uploaded to it:
+    service, runtime, owner, image (id, or name when there is no id), active,
+    uploaded (time), missing_since (time it was first found not running),
+    failed_image and retry_at (after a failed scan or upload)."""
+    if not SBOM_STATE.exists():
+        return {}
+    data = json.loads(SBOM_STATE.read_text())
+    projects = data.get("projects") if isinstance(data, dict) else None
+    if not isinstance(projects, dict):
+        raise ValueError("no 'projects' object")
+    return projects
+
+
+def save_sbom_state(state: dict) -> None:
+    SBOM_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SBOM_STATE.with_name(SBOM_STATE.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"projects": state}, f, indent=1, sort_keys=True)
+    os.replace(tmp, SBOM_STATE)
+
+
+def bom_path(project: str) -> Path:
+    return SBOM_DIR / (hashlib.sha256(project.encode()).hexdigest() + ".json.gz")
+
+
+def save_bom(project: str, bom: dict) -> None:
+    SBOM_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = bom_path(project)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb") as f:
+        f.write(json.dumps(bom).encode())
+    os.replace(tmp, path)
+
+
+def load_bom(project: str):
+    try:
+        with gzip.open(bom_path(project), "rb") as f:
+            return json.loads(f.read())
+    except (OSError, ValueError, EOFError):
+        return None
+
+
+def sbom_current(services: list) -> dict:
+    """project -> what runs for it now: service, child, runtime, owner, image,
+    and a container to scan. Containers grouped under one image project
+    (image-<name>) may run different tags; the smallest image id is taken, so
+    the choice does not change from run to run."""
+    current = {}
+    for svc in services:
+        for c in svc.containers:
+            child = sbom_project_name(c, svc)
+            key = f"{svc.name}/{child}"
+            image = c.get("image_id") or c.get("image") or ""
+            if key not in current or image < current[key]["image"]:
+                current[key] = {"service": svc.name, "child": child, "runtime": svc.runtime,
+                                "owner": svc.owner, "image": image, "container": c, "svc": svc}
+    return current
+
+
+def sbom_plan(state: dict, current: dict, failed: set, now: float,
+              changed_only: bool = False, services: list = None) -> dict:
+    """What a run has to do, as lists of projects:
+      scan     scan and upload (with changed_only: only new or changed images, or
+               projects that are inactive; an image that failed is retried after
+               SBOM_RETRY_AFTER)
+      back     running again before it was deactivated (clears missing_since)
+      missing  active but not running: note the time, deactivate later
+      retire   not running for SBOM_RETIRE_AFTER: deactivate
+    Projects of a runtime that could not be listed (failed) are left alone, and
+    with services (a run for some services only) nothing is deactivated."""
+    def due(key, cur):
+        st = state.get(key)
+        if not changed_only:
+            return True
+        if st and st.get("failed_image") == cur["image"] and now < st.get("retry_at", 0):
+            return False
+        return not st or not st.get("active") or st.get("image") != cur["image"]
+
+    plan = {"scan": [], "back": [], "missing": [], "retire": []}
+    for key, cur in sorted(current.items()):
+        if services is not None and cur["service"] not in services:
+            continue
+        if due(key, cur):
+            plan["scan"].append(key)
+        elif state.get(key, {}).get("missing_since"):
+            plan["back"].append(key)
+    if services is not None:
+        return plan
+    for key, st in sorted(state.items()):
+        if key in current or not st.get("active") or (st.get("runtime"), st.get("owner")) in failed:
+            continue
+        since = st.get("missing_since")
+        if not since:
+            plan["missing"].append(key)
+        elif now - since >= SBOM_RETIRE_AFTER and not (changed_only and now < st.get("retry_at", 0)):
+            plan["retire"].append(key)
+    return plan
+
+
 def cmd_sbom(args) -> int:
     host = os.environ.get("HOST_NAME") or os.uname().nodename.split(".")[0]
     dt_url = os.environ.get("DT_URL")
-    key_file = Path(os.environ.get("DT_API_KEY_FILE", CONF_DIR / "secrets" / "dtrack.apikey"))
+    key_file = Path(os.environ.get("DT_API_KEY_FILE", DT_KEY_FILE))
     if not dt_url or not key_file.is_file():
         log(f"ERROR: DT_URL must be set and {key_file} must exist")
         return 2
     dt = DependencyTrack(dt_url, key_file.read_text().strip())
 
+    # One run at a time: the state file and the projects are shared. A quick
+    # run gives way (inventory starts another while anything is still due); the
+    # daily run waits.
+    SBOM_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(SBOM_LOCK, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.changed else 0))
+    except BlockingIOError:
+        lock.close()
+        log("Another SBOM run is in progress; leaving it to that one")
+        return 0
+    with lock:
+        return sbom_run(args, dt, host)
+
+
+def sbom_run(args, dt, host: str) -> int:
+    try:
+        state = load_sbom_state()
+    except (OSError, ValueError) as e:
+        log(f"WARNING: {SBOM_STATE} is unreadable ({e}); starting from scratch")
+        state = {}
     services = load_registry()
     if args.service:
         services = [s for s in services if s.name in args.service]
-    attach_containers(services)
-
-    failures = 0
+    failed = set()
+    attach_containers(services, failed=failed)
     for svc in services:
-        if not svc.containers:
-            log(f"{svc.name}: no running containers, skipped")
-            continue
-        # Project tree: <service> @ <host>  ->  <service>/<container> @ <host>
-        # (<service>/image-<name> for containers without a stable name).
-        # Blackbox turns projects tagged "service" into collections that add up
-        # their containers; a collection takes no BOM, but it exists, so go on.
-        try:
-            dt.upload(svc.name, host, EMPTY_BOM, [host, svc.name, "service"])
-        except (RuntimeError, OSError) as e:
-            if "collection project" not in str(e):
-                log(f"ERROR: {svc.name}: cannot create parent project: {e}")
-                failures += 1
-                continue
-        boms = {}
-        uploaded = set()
-        for c in svc.containers:
-            image_key = c["image_id"] or c["image"]
-            child = sbom_project_name(c, svc)
-            if child in uploaded:
-                continue
+        if not args.changed and not svc.containers and (svc.runtime, svc.owner) not in failed:
+            log(f"{svc.name}: no running containers")
+    current = sbom_current(services)
+    now = time.time()
+    plan = sbom_plan(state, current, failed, now, changed_only=args.changed,
+                     services=[s.name for s in services] if args.service else None)
+    failures = 0
+
+    for key in plan["back"]:
+        state[key].pop("missing_since", None)
+        log(f"{key}: running again")
+    for key in plan["missing"]:
+        state[key]["missing_since"] = now
+        for k in ("failed_image", "retry_at"):
+            state[key].pop(k, None)
+        log(f"{key}: not running; deactivated in Dependency-Track if it stays down "
+            f"{SBOM_RETIRE_AFTER // 60} minutes")
+    if plan["back"] or plan["missing"]:
+        save_sbom_state(state)
+
+    # Project tree: <service> @ <host>  ->  <service>/<container> @ <host>
+    # (<service>/image-<name> for containers without a stable name).
+    # Blackbox turns projects tagged "service" into collections that add up
+    # their active containers; a collection takes no BOM, but it exists, so go on.
+    boms = {}
+    parents_ok = {}
+    for key in plan["scan"]:
+        cur = current[key]
+        svc, c = cur["svc"], cur["container"]
+        if svc.name not in parents_ok:
             try:
-                if image_key not in boms:
-                    log(f"{svc.name}: scanning {c['image']}")
-                    boms[image_key] = scan_image(svc, c)
-                dt.upload(f"{svc.name}/{child}", host, boms[image_key], [host, svc.name],
-                          parent=(svc.name, host))
-                uploaded.add(child)
-                log(f"{svc.name}: uploaded SBOM for {child} ({len(boms[image_key].get('components', []))} components)")
-            except subprocess.CalledProcessError as e:
-                log(f"ERROR: {svc.name}/{c['name']}: {' '.join(e.cmd[:3])} failed: {(e.stderr or '').strip()[:300]}")
+                dt.upload(svc.name, host, EMPTY_BOM, [host, svc.name, "service"])
+                parents_ok[svc.name] = True
+            except (RuntimeError, OSError) as e:
+                parents_ok[svc.name] = "collection project" in str(e)
+                if not parents_ok[svc.name]:
+                    log(f"ERROR: {svc.name}: cannot create parent project: {e}")
+        entry = state.setdefault(key, {"active": False})
+        entry.update(service=cur["service"], runtime=cur["runtime"], owner=cur["owner"])
+        try:
+            if not parents_ok[svc.name]:
+                raise RuntimeError("no parent project")
+            if cur["image"] not in boms:
+                log(f"{svc.name}: scanning {c['image']}")
+                boms[cur["image"]] = scan_image(svc, c)
+            bom = boms[cur["image"]]
+            dt.upload(key, host, bom, [host, svc.name], parent=(svc.name, host), active=True)
+            save_bom(key, bom)
+            entry.update(image=cur["image"], active=True, uploaded=now)
+            for k in ("missing_since", "failed_image", "retry_at"):
+                entry.pop(k, None)
+            log(f"{svc.name}: uploaded SBOM for {cur['child']} ({len(bom.get('components', []))} components)")
+        except subprocess.CalledProcessError as e:
+            log(f"ERROR: {key}: {' '.join(e.cmd[:3])} failed: {(e.stderr or '').strip()[:300]}")
+            entry.update(failed_image=cur["image"], retry_at=now + SBOM_RETRY_AFTER)
+            failures += 1
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            if "inactive Parent" in str(e):
+                e = (f"{e}. Blackbox makes {svc.name} @ {host} active again within 10 minutes "
+                     "of any of its containers being active")
+            log(f"ERROR: {key}: {e}")
+            entry.update(failed_image=cur["image"], retry_at=now + SBOM_RETRY_AFTER)
+            failures += 1
+        save_sbom_state(state)
+
+    # Deactivate by uploading the project's last BOM again: inactive, it drops
+    # out of the totals, and keeps its components and their triage for when the
+    # container runs again.
+    for key in plan["retire"]:
+        st = state[key]
+        bom = load_bom(key)
+        try:
+            dt.upload(key, host, bom or EMPTY_BOM, [], active=False, create=False)
+            log(f"{key}: not running since {datetime.fromtimestamp(st['missing_since']):%Y-%m-%d %H:%M}; "
+                "deactivated in Dependency-Track")
+        except (RuntimeError, OSError) as e:
+            if "HTTP 404" not in str(e):
+                log(f"ERROR: {key}: cannot deactivate: {e}")
+                st["retry_at"] = now + SBOM_RETRY_AFTER
                 failures += 1
-            except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
-                log(f"ERROR: {svc.name}/{c['name']}: {e}")
-                failures += 1
+                save_sbom_state(state)
+                continue
+            log(f"{key}: no longer in Dependency-Track")
+        st["active"] = False
+        for k in ("missing_since", "retry_at"):
+            st.pop(k, None)
+        save_sbom_state(state)
     return 1 if failures else 0
 
 
@@ -1215,8 +1442,8 @@ def cmd_edit(args) -> int:
             name = ask_name(suggestion, {x.name for x in services} - {s.name})
             if name != s.name:
                 print(f"  Renamed {s.name} to {name}. New logs and metrics use the new name; stored logs keep\n"
-                      f"  the old one. Dependency-Track gets a project '{name}' at the next scan; the old\n"
-                      f"  project '{s.name}' stays there until you delete it.")
+                      f"  the old one. Dependency-Track gets a project '{name}' within minutes; the\n"
+                      f"  projects under '{s.name}' are made inactive after 30 minutes, '{s.name}' itself after 7 days.")
                 s.name = name
                 save_registry(services)
                 services.sort(key=lambda x: x.name)
@@ -2349,9 +2576,13 @@ def main() -> int:
     p.set_defaults(func=cmd_remove)
     p = sub.add_parser("inventory", help="write the container-to-service table for Vector")
     p.add_argument("--no-reload", action="store_true", help="don't reload Vector afterwards")
+    p.add_argument("--no-trigger", action="store_true",
+                   help="don't start a quick SBOM run when Dependency-Track is behind")
     p.set_defaults(func=cmd_inventory)
     p = sub.add_parser("sbom", help="scan images and upload SBOMs")
     p.add_argument("service", nargs="*", help="only these services")
+    p.add_argument("--changed", action="store_true",
+                   help="only new or changed images and stopped containers (what inventory starts)")
     p.set_defaults(func=cmd_sbom)
     p = sub.add_parser("render", help="fill @NAME@ placeholders in a template from an env file")
     p.add_argument("template")
